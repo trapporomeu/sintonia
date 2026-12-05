@@ -29,9 +29,22 @@ O `.env` tem a senha do banco: ele está no `.gitignore` e nunca deve ir para o 
 
 ### Áudio, câmera e tela nas salas de voz (P2P)
 
-Sem isso, as salas de voz só mostram quem está nelas. Com isso, as pessoas se ouvem, se veem e compartilham a tela.
+Não precisa configurar nada além do banco. Depois do `npm run db:migrate`, as pessoas na mesma sala se ouvem, se veem e compartilham a tela.
 
-O áudio e o vídeo vão direto de um navegador para o outro (WebRTC). Falta só um servidor pequeno de **sinalização**, que apresenta as pessoas da sala umas às outras. Ele fica na pasta `signal/` e precisa ficar ligado o tempo todo, por isso não roda na Vercel. O Render serve, e o plano gratuito dá para começar.
+O áudio e o vídeo vão direto de um navegador para o outro (WebRTC), como no Ecoa. Para se acharem, os navegadores trocam umas mensagens curtas ("como me conectar"); elas passam pela própria API da Vercel e ficam guardadas por segundos na tabela `voice_signals` do Neon.
+
+O que isso custa:
+- Enquanto alguém está numa sala, o navegador consulta a API a cada 2,5 s (a cada 0,6 s nos primeiros segundos, quando a ligação está se acertando). Uma pessoa por 1 hora numa sala dá umas 1.500 chamadas. O plano grátis da Vercel tem limite mensal de chamadas; para um grupo de amigos sobra, mas vale olhar em **Usage** na Vercel de vez em quando.
+- O Neon fica acordado enquanto tem gente numa sala, o que gasta horas de computação do plano grátis.
+- Entrar na sala e ver a câmera de alguém leva de 1 a 3 segundos.
+
+Duas coisas para saber:
+- A ligação usa só servidores STUN do Google, como o Ecoa. Em algumas redes (empresas, alguns 4G) duas pessoas não conseguem se conectar direto; para isso existe o TURN, que dá para somar pela variável `ICE_SERVERS` na Vercel.
+- Em salas grandes (mais de 6 ou 8 pessoas com câmera) cada navegador manda vídeo para todos, e a internet de quem envia pesa.
+
+#### Opcional: sinalização mais rápida (Render)
+
+Se o site crescer, dá para tirar essas consultas da Vercel e do Neon com um servidor pequeno de sinalização (pasta `signal/`, Socket.IO). Com ele, entrar na sala fica instantâneo. Sem ele, tudo continua funcionando.
 
 1. **Gerar o segredo.** No computador, rode:
 
@@ -42,19 +55,11 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
    Copie o resultado. Ele vai em dois lugares (Render e Vercel) e em mais nenhum.
 2. **Criar o servidor no Render.** Crie uma conta em https://render.com entrando com o GitHub. Clique em **New → Blueprint**, escolha o repositório `trapporomeu/sintonia` e confirme: o arquivo `render.yaml` já diz o que criar (`sintonia-sinalizacao`, pasta `signal`). Quando pedir as variáveis:
    - `SIGNAL_SECRET` = o segredo do passo 1
-   - `ALLOWED_ORIGINS` = o endereço do site na Vercel, sem barra no fim, ex.: `https://sintonia.vercel.app` (se tiver mais de um, separe por vírgula)
-3. **Pegar o endereço.** Quando o deploy terminar, o Render mostra o endereço do serviço (algo como `https://sintonia-sinalizacao.onrender.com`). Abra no navegador: deve aparecer "Sinalização da Sintonia no ar."
-4. **Cadastrar na Vercel.** Em **Settings → Environment Variables**, crie, marcando Production, Preview e Development:
-   - `SIGNAL_URL` = o endereço do passo 3
-   - `SIGNAL_SECRET` = o mesmo segredo do passo 1 (pode marcar como *Sensitive*)
-5. Em **Deployments**, faça **⋯ → Redeploy** no último deploy.
-6. **Testar.** Abra o site em dois navegadores (ou no celular), entre com contas diferentes no mesmo grupo e entre na mesma sala de voz. O navegador vai pedir o microfone; aceite.
+   - `ALLOWED_ORIGINS` = o endereço do site na Vercel, sem barra no fim, ex.: `https://sintonia.vercel.app`
+3. **Pegar o endereço.** Quando o deploy terminar, abra o endereço do serviço (algo como `https://sintonia-sinalizacao.onrender.com`): deve aparecer "Sinalização da Sintonia no ar."
+4. **Cadastrar na Vercel** (Production, Preview e Development): `SIGNAL_URL` = o endereço do passo 3 e `SIGNAL_SECRET` = o mesmo segredo (pode marcar como *Sensitive*). Depois, **Deployments → ⋯ → Redeploy**.
 
-Como funciona a segurança: a Vercel confere se a pessoa é do grupo e entrega uma chave de 12 horas, assinada com o segredo, que só vale para aquela sala. O servidor de sinalização recusa quem chega sem chave válida e só aceita conexões vindas dos endereços em `ALLOWED_ORIGINS`.
-
-Duas coisas para saber:
-- No plano gratuito, o Render desliga o serviço depois de uns 15 minutos sem uso. A primeira pessoa a entrar numa sala depois disso pode esperar perto de um minuto. Um plano pago acaba com essa espera.
-- Como no Ecoa, a ligação usa só servidores STUN do Google. Em algumas redes (empresas, alguns 4G) duas pessoas não conseguem se conectar direto; para isso existe o TURN, que dá para somar depois pela variável `ICE_SERVERS`. Em salas grandes (mais de 6 ou 8 pessoas com câmera) cada navegador manda vídeo para todos, e a internet de quem envia pesa.
+O site passa a usar o Render sozinho quando as duas variáveis existem. No plano gratuito do Render, a primeira pessoa a entrar numa sala depois de uns 15 minutos parado pode esperar perto de um minuto.
 
 ## Rodar no computador
 
@@ -71,18 +76,20 @@ Abre em http://localhost:5173. Lê o `.env` se existir; sem ele, modo demonstra�
 - `db/migrations/003_perfil_e_status.sql`: "Sobre mim", cor do banner e status (Online, Ausente, Não perturbe, Invisível)
 - `db/migrations/004_categorias.sql`: categorias de canais (grupos antigos ganham "Canais de texto" e "Canais de voz")
 - `db/migrations/005_mensagens_editadas.sql`: marca de mensagem editada
+- `db/migrations/006_voz_pelo_banco.sql`: troca de mensagens das salas de voz pelo banco (sem servidor extra)
 - `scripts/migrate.mjs`: aplica as migrações que faltam e registra em `schema_migrations`
 - `scripts/check-db.mjs`: testa a conexão e lista as tabelas
 - `lib/db.js`: lê a conexão só de `DATABASE_URL` / `POSTGRES_URL`
 - `api/health.js`: diz ao site se o banco está ok, faltando ou sem tabelas, e se a voz está configurada
 - `api/embed.js`: prévia de links (título, descrição e imagem), sem acessar endereços internos
-- `api/voice.js` + `lib/signal.js`: presença nas salas e chave de entrada na sinalização
-- `signal/server.mjs`: servidor de sinalização (Socket.IO), publicado à parte no Render (`render.yaml`)
+- `api/voice.js`: presença nas salas e a troca de mensagens que conecta os navegadores (pelo Neon, ou chave para o Socket.IO)
+- `lib/signal.js`: servidores STUN/TURN e chave do servidor opcional
+- `signal/server.mjs`: servidor de sinalização opcional (Socket.IO), publicado à parte no Render (`render.yaml`)
 - `public/p2p.js`: ligação P2P entre os navegadores da sala (WebRTC)
 - `public/vendor/socket.io.min.js`: cliente do Socket.IO (licença MIT), carregado só quando alguém entra numa sala
 
 ## Limites conhecidos
 
-Sem `SIGNAL_URL` e `SIGNAL_SECRET`, a sala de voz só guarda quem está nela e quem silenciou; não passa áudio nem vídeo. No modo demonstração as outras pessoas são simuladas, então também não há som delas.
+No modo demonstração as outras pessoas são simuladas, então não há som delas.
 
 Ícones: Puffy Filled, da Icons8 (https://icons8.com).

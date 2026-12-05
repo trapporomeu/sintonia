@@ -1,9 +1,11 @@
 // Salas de voz P2P, como o Ecoa: cada navegador conecta direto nos outros da
-// sala (WebRTC em malha). O servidor de sinalização (signal/server.mjs) só
-// apresenta as pessoas e repassa oferta, resposta e candidatos ICE.
+// sala (WebRTC em malha). Para se acharem, eles trocam oferta, resposta e
+// candidatos ICE por um "transporte":
+//   httpTransport   pela API da Vercel e o banco Neon (padrão, sem servidor extra)
+//   socketTransport pelo servidor Socket.IO em signal/ (opcional, mais rápido)
 //
 // Uso:
-//   const mesh = SintoniaP2P.connect({ url, token, iceServers, state, local, on... })
+//   const mesh = SintoniaP2P.connect({ transport, iceServers, me, state, local, on... })
 //   mesh.setTrack('mic' | 'camera' | 'screen', stream | null)
 //   mesh.sendState()   // depois de silenciar, ligar câmera etc.
 //   mesh.close()
@@ -29,9 +31,145 @@
     return { type: desc.type, sdp };
   }
 
+  // ---------- Transporte pelo Socket.IO (servidor em signal/) ----------
+  function socketTransport({ url, token }) {
+    let socket = null;
+    return {
+      start(h) {
+        socket = window.io(url, {
+          auth: (cb) => cb({ token, state: h.state() }),
+          transports: ['websocket', 'polling'],
+          reconnectionDelay: 800,
+          reconnectionDelayMax: 6000,
+        });
+        socket.on('connect', () => h.status('connected'));
+        socket.io.on('reconnect_attempt', () => h.status('reconnecting'));
+        socket.on('connect_error', (err) => {
+          if (err?.message === 'unauthorized') h.error('A chave da sala expirou. Saia e entre de novo.');
+          else h.status('reconnecting');
+        });
+        socket.on('voice:welcome', ({ peers }) => h.welcome(peers));
+        socket.on('voice:peer-joined', ({ id, state }) => h.joined(id, state));
+        socket.on('voice:peer-left', ({ id }) => h.left(id));
+        socket.on('voice:state', ({ id, state }) => h.peerState(id, state));
+        socket.on('voice:signal', ({ from, data }) => h.signal(from, data));
+        socket.on('voice:replaced', () => h.error('Você entrou nesta sala em outra aba.'));
+      },
+      send(to, data) { socket?.emit('voice:signal', { to, data }); },
+      sendState(state) { socket?.emit('voice:state', state); },
+      close() {
+        if (!socket) return;
+        socket.removeAllListeners();
+        socket.io.removeAllListeners?.();
+        socket.disconnect();
+      },
+    };
+  }
+
+  // ---------- Transporte pela API (Vercel + Neon), sem servidor extra ----------
+  // Cada navegador consulta /api/voice: a cada 0,6 s enquanto as ligações se
+  // acertam, a cada 2,5 s depois. O que tem para mandar vai junto na consulta.
+  function httpTransport({ post, channelId }) {
+    const session = (crypto.randomUUID?.() || Math.random().toString(36).slice(2) + Date.now().toString(36)).replace(/[^\w-]/g, '');
+    const known = new Map();   // id -> { session, sig }
+    let h = null;
+    let closed = false;
+    let busy = false;
+    let timer = null;
+    let fastUntil = 0;
+    let failures = 0;
+    let out = [];
+
+    const sigOf = (st) => JSON.stringify(st || {});
+    function syncPeers(list, first = false) {
+      const seen = new Set();
+      for (const p of list) {
+        seen.add(p.id);
+        const k = known.get(p.id);
+        if (!k) { known.set(p.id, { session: p.session, sig: sigOf(p.state) }); if (!first) h.joined(p.id, p.state); continue; }
+        if (k.session !== p.session) {
+          // Saiu e voltou: começa uma ligação nova
+          h.left(p.id);
+          known.set(p.id, { session: p.session, sig: sigOf(p.state) });
+          h.joined(p.id, p.state);
+          fastUntil = Date.now() + 15000;
+        } else if (k.sig !== sigOf(p.state)) {
+          k.sig = sigOf(p.state);
+          h.peerState(p.id, p.state);
+        }
+      }
+      for (const id of [...known.keys()]) if (!seen.has(id)) { known.delete(id); h.left(id); }
+    }
+
+    function schedule(ms) {
+      if (closed) return;
+      clearTimeout(timer);
+      const base = out.length ? 40 : Date.now() < fastUntil ? 600 : 2500;
+      timer = setTimeout(tick, ms ?? base * Math.min(1 + failures, 5));
+    }
+
+    async function tick() {
+      if (closed || busy) return;
+      busy = true;
+      clearTimeout(timer);
+      const items = out.splice(0, 60);
+      try {
+        const r = await post({ action: 'rtc-poll', channelId, session, state: h.state(), out: items });
+        if (closed) return;
+        if (r.replaced) { h.error('Você saiu da sala ou entrou nela em outra aba.'); return; }
+        if (failures) h.status('connected');
+        failures = 0;
+        const before = known.size;
+        syncPeers(r.peers || []);
+        if (known.size !== before) fastUntil = Date.now() + 15000;
+        for (const sgl of r.signals || []) {
+          // recado de uma sessão que já acabou não serve
+          if (known.get(sgl.from)?.session === sgl.fromSession) h.signal(sgl.from, sgl.data);
+        }
+        if ((r.signals || []).length || items.length) fastUntil = Math.max(fastUntil, Date.now() + 8000);
+      } catch (err) {
+        if (closed) return;
+        out = items.concat(out);
+        failures++;
+        if (failures === 2) h.status('reconnecting');
+      } finally {
+        busy = false;
+        schedule();
+      }
+    }
+
+    return {
+      async start(handlers) {
+        h = handlers;
+        fastUntil = Date.now() + 15000;
+        try {
+          const r = await post({ action: 'rtc-join', channelId, session, state: h.state() });
+          if (closed) return;
+          syncPeers(r.peers || [], true);
+          h.status('connected');
+          h.welcome(r.peers || [], { iceServers: r.iceServers });
+          schedule(300);
+        } catch (err) {
+          if (!closed) h.error(err?.message || 'Não deu para conectar à sala. Tente de novo.');
+        }
+      },
+      send(to, data) {
+        const k = known.get(to);
+        if (!k) return;
+        out.push({ to, toSession: k.session, data });
+        if (!busy) schedule(40);
+      },
+      sendState() {
+        fastUntil = Math.max(fastUntil, Date.now() + 4000);
+        if (!busy) schedule(40);
+      },
+      close() { closed = true; clearTimeout(timer); },
+    };
+  }
+
   function connect(opts) {
     const {
-      url, token, iceServers, me,
+      transport, iceServers, me,
       state,          // () => { muted, deaf }
       local,          // () => { mic, camera, screen } (MediaStreams ou null)
       onPeers,        // (ids[]) quem está conectado na sala agora
@@ -43,6 +181,8 @@
     } = opts;
 
     const peers = new Map();
+    // STUN do Google, como o Ecoa; a API pode mandar outra lista (ICE_SERVERS)
+    let ice = iceServers?.length ? iceServers : [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
     let closed = false;
     let welcomed = false;
 
@@ -52,20 +192,13 @@
       return { muted: !!s.muted, deaf: !!s.deaf, streams: { camera: l.camera?.id || null, screen: l.screen?.id || null } };
     };
 
-    const socket = window.io(url, {
-      auth: (cb) => cb({ token, state: fullState() }),
-      transports: ['websocket', 'polling'],
-      reconnectionDelay: 800,
-      reconnectionDelayMax: 6000,
-    });
-
     const joinTimer = setTimeout(() => {
       if (!welcomed && !closed) { close(); onError?.('Não deu para conectar à sala. Tente de novo.'); }
     }, 10000);
 
     const emitPeers = () => onPeers?.([...peers.keys()]);
 
-    function send(to, data) { socket.emit('voice:signal', { to, data }); }
+    function send(to, data) { transport.send(to, data); }
 
     function addLocalTracks(peer) {
       const l = local();
@@ -93,7 +226,7 @@
     // Se os dois oferecessem juntos, um teria de desfazer a própria oferta, e
     // alguns Chromium param de juntar candidatos ICE depois disso.
     function createPeer(id, initiator = false) {
-      const pc = new RTCPeerConnection({ iceServers });
+      const pc = new RTCPeerConnection({ iceServers: ice });
       const peer = {
         id, pc,
         ready: initiator,         // pode mandar oferta
@@ -200,13 +333,8 @@
       routeVideo(peer);
     }
 
-    socket.on('connect', () => onStatus?.('connected'));
-    socket.io.on('reconnect_attempt', () => onStatus?.('reconnecting'));
-    socket.on('connect_error', (err) => {
-      if (err?.message === 'unauthorized') { close(); onError?.('A chave da sala expirou. Saia e entre de novo.'); }
-      else onStatus?.('reconnecting');
-    });
-    socket.on('voice:welcome', ({ peers: list }) => {
+    function welcome(list, extra) {
+      if (extra?.iceServers?.length) ice = extra.iceServers;
       welcomed = true;
       clearTimeout(joinTimer);
       const ids = new Set(list.map((p) => p.id));
@@ -218,16 +346,22 @@
         setPeerState(p.id, p.state);
       }
       emitPeers();
+    }
+
+    transport.start({
+      state: fullState,
+      welcome,
+      joined(id, st) {
+        if (peers.has(id)) dropPeer(id);
+        createPeer(id, true);
+        setPeerState(id, st);
+      },
+      left: dropPeer,
+      peerState: setPeerState,
+      signal: (from, data) => onSignal({ from, data }),
+      status: (st) => onStatus?.(st),
+      error(msg) { if (closed) return; close(); onError?.(msg); },
     });
-    socket.on('voice:peer-joined', ({ id, state: st }) => {
-      if (peers.has(id)) dropPeer(id);
-      createPeer(id, true);
-      setPeerState(id, st);
-    });
-    socket.on('voice:peer-left', ({ id }) => dropPeer(id));
-    socket.on('voice:state', ({ id, state: st }) => setPeerState(id, st));
-    socket.on('voice:signal', onSignal);
-    socket.on('voice:replaced', () => { close(); onError?.('Você entrou nesta sala em outra aba.'); });
 
     function setTrack(kind, stream) {
       for (const peer of peers.values()) {
@@ -245,7 +379,7 @@
     }
 
     function sendState() {
-      if (!closed) socket.emit('voice:state', fullState());
+      if (!closed) transport.sendState(fullState());
     }
 
     function close() {
@@ -253,14 +387,12 @@
       closed = true;
       clearTimeout(joinTimer);
       for (const id of [...peers.keys()]) dropPeer(id);
-      socket.removeAllListeners();
-      socket.io.removeAllListeners?.();
-      socket.disconnect();
+      transport.close();
     }
 
     onStatus?.('connecting');
     return { setTrack, sendState, close, get peers() { return [...peers.keys()]; } };
   }
 
-  window.SintoniaP2P = { connect };
+  window.SintoniaP2P = { connect, socketTransport, httpTransport };
 })();

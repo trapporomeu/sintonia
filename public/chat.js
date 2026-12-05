@@ -42,7 +42,7 @@
   const lastSig = {};
   const voice = { cid: null, muted: false, deaf: false, cam: null, screen: null, mic: null, analyser: null, speaking: new Set(),
     mesh: null, remote: {}, meters: {} };   // mesh: ligações P2P; remote[id] = { cam, screen }; meters[id] = medidor de voz
-  let P2P = false;        // a sinalização está configurada? (áudio e vídeo de verdade, direto entre navegadores)
+  let P2P = false;        // como os navegadores se acham: 'neon' (pela API, padrão) ou 'socket' (servidor em signal/)
   let editing = null;     // { cid, mid, text } mensagem sendo editada
   const more = {};        // cid -> ainda há mensagens antigas no servidor
   const loadingOlder = {};
@@ -947,7 +947,8 @@
         if (isHome() && !channel()) renderFriends();
       } catch {}
     }, 8000);
-    setInterval(() => { if (voice.cid) sendPresence(); }, 10000);
+    // Com a voz ligada pelo Neon, a própria consulta da ligação já mantém a presença
+    setInterval(() => { if (voice.cid && !(voice.mesh && P2P === 'neon')) sendPresence(); }, 10000);
   }
 
 
@@ -1388,8 +1389,8 @@
     sendPresence();
     toast(`Você entrou em ${c.name}`);
     chime('join');
-    // Com a sinalização configurada, o microfone vai para a sala de verdade (P2P).
-    // Sem ela, o microfone só acende o indicador "falando".
+    // Com o banco conectado, o microfone vai para a sala de verdade (P2P).
+    // No modo demonstração, só acende o indicador "falando".
     if (navigator.mediaDevices?.getUserMedia) {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: micConstraints() });
@@ -1423,11 +1424,22 @@
 
   async function connectMesh(cid) {
     try {
-      await loadSocketIO();
-      const { url, token, iceServers } = await api('/api/voice', { method: 'POST', body: { action: 'token', channelId: cid } });
+      let transport; let iceServers = null;
+      if (P2P === 'socket') {
+        await loadSocketIO();
+        const t = await api('/api/voice', { method: 'POST', body: { action: 'token', channelId: cid } });
+        transport = window.SintoniaP2P.socketTransport(t);
+        iceServers = t.iceServers;
+      } else {
+        // Sem servidor extra: a troca passa pela API da Vercel e pelo Neon
+        transport = window.SintoniaP2P.httpTransport({
+          channelId: cid,
+          post: (body) => api('/api/voice', { method: 'POST', body }),
+        });
+      }
       if (voice.cid !== cid) return;
       voice.mesh = window.SintoniaP2P.connect({
-        url, token, iceServers, me: ME,
+        transport, iceServers, me: ME,
         state: () => ({ muted: voice.muted, deaf: voice.deaf }),
         local: () => ({ mic: voice.mic, camera: voice.cam, screen: voice.screen }),
         onVideo: (id, kind, stream) => {
@@ -3088,7 +3100,7 @@
       const { user: u } = await api('/api/auth').catch(() => ({ user: null }));
       if (!u) { location.replace('index.html'); return; }
       MODE = 'remote';
-      P2P = !!health.voice;
+      P2P = health.voice === 'socket' ? 'socket' : 'neon';
       me = u; ME = u.id;
       let saved = {};
       try { saved = JSON.parse(localStorage.getItem(ACTIVE)) || {}; } catch {}
