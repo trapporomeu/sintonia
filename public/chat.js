@@ -368,19 +368,22 @@
     $('head-kind').hidden = false;
     $('head-kind').style.setProperty('--src', `url(${ICON(friendsPage ? 'groups' : c.dm ? 'speech-bubble' : c.type === 'text' ? 'hashtag' : 'high-volume')})`);
     $('channel-name').textContent = friendsPage ? 'Amigos' : c.name;
-    $('channel-topic').textContent = friendsPage ? '' : c.dm ? (user(c.with).handle ? '@' + user(c.with).handle : '') : c.type === 'text' ? c.topic || '' : 'Sala de voz';
+    $('channel-topic').textContent = friendsPage ? '' : c.dm ? (user(c.with).handle ? '@' + user(c.with).handle : '') : c.type === 'text' ? c.topic || ''
+      : c.occupants.length ? `${c.occupants.length} na sala` : 'Ninguém por aqui ainda';
+    const isVoice = c && c.type === 'voice';
     $('channel-topic').hidden = !$('channel-topic').textContent;
-    $('head-divider').hidden = $('channel-topic').hidden && !friendsPage;
+    // Na sala de voz o Ecoa mostra só "N na sala", sem a barrinha
+    $('head-divider').hidden = ($('channel-topic').hidden && !friendsPage) || isVoice;
     $('friend-tabs').hidden = !friendsPage;
     $('members-btn').setAttribute('aria-pressed', String(state.showMembers));
     $('members-btn').classList.toggle('on', state.showMembers);
     $('members-btn').setAttribute('aria-label', c?.dm ? 'Mostrar perfil' : 'Mostrar membros');
     $('app').classList.toggle('friends-page', friendsPage);
-    $('app').classList.toggle('no-members', friendsPage ? false : !state.showMembers || !c);
+    $('app').classList.toggle('no-members', friendsPage ? false : !state.showMembers || !c || isVoice);
     const textual = c && c.type === 'text';
-    $('search').closest('.search').style.visibility = textual ? '' : 'hidden';
-    $('pins-btn').style.visibility = textual ? '' : 'hidden';
-    $('members-btn').style.visibility = c ? '' : 'hidden';
+    $('search').closest('.search').hidden = !textual;
+    $('pins-btn').hidden = !textual;
+    $('members-btn').hidden = !c || isVoice;
     if (c) $('input').placeholder = c.dm ? `Mensagem para ${first(c.name)}` : `Mensagem em #${c.name}`;
     document.title = friendsPage ? 'Amigos · Sintonia'
       : c.dm ? `${c.name} · Sintonia`
@@ -503,34 +506,34 @@
     const c = channel();
     if (!c || c.type !== 'voice') return;
     const inThis = voice.cid === c.id;
+    const people = c.occupants;
+    // Como no Ecoa: quem está na sala aparece antes de você entrar; o rodapé
+    // troca o botão de entrar pelos controles da chamada.
     $('stage-controls').hidden = !inThis;
-    $('stage-empty').hidden = inThis;
-    $('stage-grid').hidden = !inThis;
-    if (!inThis) {
+    $('join-btn').hidden = inThis;
+    $('join-label').textContent = voice.cid ? 'Trocar para esta sala' : 'Entrar na sala de voz';
+    $('stage-empty').hidden = people.length > 0;
+    $('stage-grid').hidden = !people.length;
+    if (!people.length) {
       $('stage-grid').dataset.sig = '';
       $('stage-empty-title').textContent = c.name;
-      const people = c.occupants.map((id) => first(user(id).name));
-      $('stage-empty-text').textContent = people.length
-        ? `${people.length === 1 ? people[0] + ' está' : people.slice(0, -1).join(', ') + ' e ' + people.at(-1) + ' estão'} aqui.`
-        : 'Ninguém por aqui ainda. Entre e chame a turma.';
-      $('join-btn').textContent = voice.cid ? 'Trocar para esta sala' : 'Entrar na sala';
       return;
     }
     const grid = $('stage-grid');
     const tiles = [];
-    if (voice.screen) tiles.push(`<div class="tile wide" data-tile="screen"><div class="name">Sua tela</div></div>`);
-    for (const [id, r] of Object.entries(voice.remote)) {
+    if (inThis && voice.screen) tiles.push(`<div class="tile wide" data-tile="screen"><div class="name">Sua tela</div></div>`);
+    if (inThis) for (const [id, r] of Object.entries(voice.remote)) {
       if (r.screen) tiles.push(`<div class="tile wide" data-tile="screen:${id}"><div class="name">Tela de ${esc(first(user(id).name))}</div></div>`);
     }
-    for (const id of c.occupants) {
-      tiles.push(`<div class="tile ${voice.speaking.has(id) ? 'speaking' : ''}" data-tile="${id}">
+    for (const id of people) {
+      tiles.push(`<div class="tile ${inThis && voice.speaking.has(id) ? 'speaking' : ''}" data-tile="${id}">
           <span class="rings"><i style="--i:0"></i><i style="--i:1"></i><i style="--i:2"></i></span>
           ${avatar(id)}
           <div class="name">${esc(id === ME ? 'Você' : first(user(id).name))}${isMuted(id) ? icon('block-microphone') : ''}</div>
         </div>`);
     }
     // Só redesenha quando algo mudou: evita a grade piscar a cada atualização
-    const sig = tiles.join('').replace(/ speaking/g, '') + (voice.cam ? 'c' : '') + (voice.screen ? 's' : '')
+    const sig = (inThis ? 'in' : 'out') + tiles.join('').replace(/ speaking/g, '') + (voice.cam ? 'c' : '') + (voice.screen ? 's' : '')
       + Object.entries(voice.remote).map(([id, r]) => `${id}:${r.cam?.id || ''}:${r.screen?.id || ''}`).join(',');
     grid.dataset.count = String(tiles.length);
     if (grid.dataset.sig !== sig) {
@@ -538,9 +541,9 @@
       const existing = {};
       grid.querySelectorAll('video').forEach((v) => { existing[v.dataset.for] = v; });
       grid.innerHTML = tiles.join('');
-      attachVideo(ME, voice.cam, true, existing);
-      attachVideo('screen', voice.screen, false, existing);
-      for (const [id, r] of Object.entries(voice.remote)) {
+      if (inThis) attachVideo(ME, voice.cam, true, existing);
+      if (inThis) attachVideo('screen', voice.screen, false, existing);
+      if (inThis) for (const [id, r] of Object.entries(voice.remote)) {
         attachVideo(id, r.cam, false, existing);
         attachVideo(`screen:${id}`, r.screen, false, existing);
       }
@@ -552,6 +555,11 @@
     mic.classList.toggle('slashed', off);
     mic.setAttribute('aria-pressed', String(off));
     mic.setAttribute('aria-label', off ? 'Ativar microfone' : 'Silenciar microfone');
+    const deaf = $('ctrl-deaf');
+    deaf.classList.toggle('muted', voice.deaf);
+    deaf.classList.toggle('slashed', voice.deaf);
+    deaf.setAttribute('aria-pressed', String(voice.deaf));
+    deaf.setAttribute('aria-label', voice.deaf ? 'Ligar áudio' : 'Desligar áudio');
     syncMediaButtons();
   }
 
@@ -2434,6 +2442,7 @@
 
     $('join-btn').addEventListener('click', () => joinVoice(channel().id));
     $('ctrl-mic').addEventListener('click', toggleMute);
+    $('ctrl-deaf').addEventListener('click', toggleDeaf);
     $('ctrl-cam').addEventListener('click', toggleCam);
     $('ctrl-screen').addEventListener('click', toggleScreen);
     $('ctrl-leave').addEventListener('click', () => leaveVoice());

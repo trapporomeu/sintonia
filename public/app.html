@@ -163,12 +163,20 @@
             <span class="mark-tile"><span class="icon" style="--src:url(assets/icons/high-volume.png)"></span></span>
           </span>
           <h3 id="stage-empty-title"></h3>
-          <p class="muted" id="stage-empty-text"></p>
-          <button class="btn primary" id="join-btn">Entrar na sala</button>
+          <p class="muted">Ninguém está na sala agora. Entre e chame a galera.</p>
         </div>
-        <div class="stage-controls" id="stage-controls" hidden><div class="call-controls">
+        <!-- Rodapé: botão de entrar, ou os controles da chamada -->
+        <div class="stage-footer">
+          <button class="btn success big" id="join-btn">
+            <span class="icon" style="--src:url(assets/icons/high-volume.png)"></span>
+            <span id="join-label">Entrar na sala de voz</span>
+          </button>
+          <div class="call-controls" id="stage-controls" hidden>
           <button class="ctrl" id="ctrl-mic" aria-label="Microfone" aria-pressed="false" data-tip="Microfone">
             <span class="icon" style="--src:url(assets/icons/microphone.png)"></span>
+          </button>
+          <button class="ctrl" id="ctrl-deaf" aria-label="Desligar áudio" aria-pressed="false" data-tip="Áudio">
+            <span class="icon" style="--src:url(assets/icons/headphones.png)"></span>
           </button>
           <button class="ctrl" id="ctrl-cam" aria-label="Câmera" aria-pressed="false" data-tip="Câmera">
             <span class="icon" style="--src:url(assets/icons/webcam.png)"></span>
@@ -179,7 +187,8 @@
           <button class="ctrl leave" id="ctrl-leave" aria-label="Sair da sala" data-tip="Sair">
             <span class="icon" style="--src:url(assets/icons/phone-disconnected.png)"></span>
           </button>
-        </div></div>
+          </div>
+        </div>
       </section>
       </div>
 

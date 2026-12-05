@@ -1,3 +1,6 @@
+/* O atributo hidden sempre vence o display das classes (.btn, .auth-or etc.). */
+[hidden] { display: none !important; }
+
 :root {
   --font: "Instrument Sans", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   --display: "Bricolage Grotesque", "Instrument Sans", system-ui, sans-serif;
