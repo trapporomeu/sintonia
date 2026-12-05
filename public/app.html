@@ -12,9 +12,11 @@
   <link rel="stylesheet" href="app.css">
   <script>
     (function () {
-      var t = localStorage.getItem('roda-theme');
-      if (!t) t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-      document.documentElement.setAttribute('data-theme', t);
+      // roda-theme: light | dark | graphite | auto
+      var t = localStorage.getItem('roda-theme') || 'auto';
+      var dark = t === 'dark' || t === 'graphite' || (t === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
+      document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+      if (t === 'graphite') document.documentElement.setAttribute('data-tone', 'graphite');
     })();
   </script>
 </head>
@@ -37,6 +39,7 @@
         </aside>
       </div>
 
+      <section class="guide" id="guide" hidden aria-label="Escolha o visual da Sintonia"></section>
       <footer class="nav-footer">
         <div class="voice-bar" id="voice-bar" hidden>
           <div class="voice-bar-info">
@@ -60,7 +63,7 @@
         </div>
 
         <div class="me-panel">
-          <button class="me" id="me-btn" aria-label="Abrir ajustes do perfil">
+          <button class="me" id="me-btn" aria-label="Mudar status" aria-haspopup="menu">
             <span class="avatar sm" id="me-avatar"></span>
             <span class="me-text">
               <strong id="me-name"></strong>
@@ -73,7 +76,7 @@
           <button class="icon-btn" id="deaf-btn" data-tip="Áudio" aria-label="Desligar áudio" aria-pressed="false">
             <span class="icon" style="--src:url(assets/icons/headphones.png)"></span>
           </button>
-          <button class="icon-btn" id="settings-btn" data-tip="Ajustes" aria-label="Ajustes">
+          <button class="icon-btn" id="settings-btn" data-tip="Configurações de usuário" aria-label="Configurações de usuário">
             <span class="icon" style="--src:url(assets/icons/settings.png)"></span>
           </button>
         </div>
@@ -107,9 +110,6 @@
           </button>
           <button class="icon-btn" id="members-btn" data-tip="Membros" aria-label="Mostrar membros" aria-pressed="true">
             <span class="icon" style="--src:url(assets/icons/groups.png)"></span>
-          </button>
-          <button class="icon-btn" id="theme-btn" data-tip="Tema" aria-label="Alternar tema">
-            <span class="icon" id="theme-icon"></span>
           </button>
         </div>
       </header>
@@ -203,6 +203,26 @@
       <form id="modal-form"></form>
     </div>
   </div>
+
+  <!-- Configurações em tela cheia (usuário ou grupo) -->
+  <div class="settings-screen" id="settings" hidden role="dialog" aria-modal="true" aria-label="Configurações">
+    <nav class="settings-nav" id="settings-nav"></nav>
+    <section class="settings-content" id="settings-content">
+      <div class="settings-inner" id="settings-inner"></div>
+    </section>
+    <button class="settings-close" id="settings-close" aria-label="Fechar configurações">
+      <span class="x"><span class="icon" style="--src:url(assets/icons/multiply.png)"></span></span>
+      <span>ESC</span>
+    </button>
+    <div class="save-bar" id="save-bar" hidden>
+      <span>Cuidado: há alterações que ainda não foram salvas.</span>
+      <button type="button" class="btn link" id="save-reset">Desfazer</button>
+      <button type="button" class="btn primary" id="save-apply">Salvar alterações</button>
+    </div>
+  </div>
+
+  <div class="context-menu" id="menu" role="menu" hidden></div>
+  <div class="profile-popout" id="popout" role="dialog" aria-label="Perfil" hidden></div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 

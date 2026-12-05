@@ -3,7 +3,7 @@
 // amigos (e pedidos), bloqueios, conversas diretas e quem está numa sala agora.
 import { getSql } from '../lib/db.js';
 import { route, send } from '../lib/http.js';
-import { requireUser, publicUser } from '../lib/auth.js';
+import { requireUser, publicUser, PROFILE_COLS, shownStatus, shownPresence } from '../lib/auth.js';
 
 export default route({
   async GET(req, res) {
@@ -17,7 +17,7 @@ export default route({
       sql`select c.id, c.group_id, c.kind, c.name, c.topic
           from channels c join group_members m on m.group_id = c.group_id and m.user_id = ${me.id}
           order by c.position, c.created_at`,
-      sql`select gm.group_id, u.id, u.handle, u.display_name, u.palette, u.is_guest,
+      sql`select gm.group_id, u.id, u.handle, u.display_name, u.palette, u.is_guest, ${sql.unsafe(PROFILE_COLS)},
                  (u.last_seen_at > now() - interval '2 minutes') as online
           from group_members gm join users u on u.id = gm.user_id
           where gm.group_id in (select group_id from group_members where user_id = ${me.id})`,
@@ -47,16 +47,16 @@ export default route({
           group by c.id`,
       // amizades e pedidos, com os dados da outra pessoa
       sql`select f.status, (f.requester_id = ${me.id}) as mine,
-                 u.id, u.handle, u.display_name, u.palette, u.is_guest,
+                 u.id, u.handle, u.display_name, u.palette, u.is_guest, ${sql.unsafe(PROFILE_COLS)},
                  (u.last_seen_at > now() - interval '2 minutes') as online
           from friendships f
           join users u on u.id = case when f.requester_id = ${me.id} then f.addressee_id else f.requester_id end
           where f.requester_id = ${me.id} or f.addressee_id = ${me.id}`,
-      sql`select u.id, u.handle, u.display_name, u.palette, u.is_guest, false as online
+      sql`select u.id, u.handle, u.display_name, u.palette, u.is_guest, ${sql.unsafe(PROFILE_COLS)}, false as online
           from blocks b join users u on u.id = b.blocked_id
           where b.blocker_id = ${me.id}`,
       // conversas diretas: com quem e quando foi a última mensagem
-      sql`select c.id, u.id as with_id, u.handle, u.display_name, u.palette, u.is_guest,
+      sql`select c.id, u.id as with_id, u.handle, u.display_name, u.palette, u.is_guest, ${sql.unsafe(PROFILE_COLS)},
                  (u.last_seen_at > now() - interval '2 minutes') as online,
                  coalesce((select max(created_at) from messages where channel_id = c.id), c.created_at) as last_at
           from dm_members d
@@ -80,14 +80,19 @@ export default route({
           where vp.updated_at > now() - interval '30 seconds'`,
     ]);
 
+    const toUser = (r) => ({
+      name: r.display_name, handle: r.handle, pal: r.palette, guest: r.is_guest,
+      about: r.about || '', banner: r.banner ?? null,
+      status: shownStatus(r.online, r.presence), presence: shownPresence(r.online, r.presence),
+    });
     const users = {};
     const membersByGroup = {};
     for (const r of members) {
-      users[r.id] = { name: r.display_name, handle: r.handle, pal: r.palette, guest: r.is_guest, status: r.online ? 'online' : 'offline' };
+      users[r.id] = toUser(r);
       (membersByGroup[r.group_id] ||= []).push(r.id);
     }
     const addUser = (r) => {
-      users[r.id] ||= { name: r.display_name, handle: r.handle, pal: r.palette, guest: r.is_guest, status: r.online ? 'online' : 'offline' };
+      users[r.id] ||= toUser(r);
     };
     const friends = {};
     for (const r of rels) {

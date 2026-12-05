@@ -17,9 +17,11 @@
   <script>
     // Aplica o tema salvo antes de pintar a página, para não piscar.
     (function () {
-      var t = localStorage.getItem('roda-theme');
-      if (!t) t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-      document.documentElement.setAttribute('data-theme', t);
+      // roda-theme: light | dark | graphite | auto
+      var t = localStorage.getItem('roda-theme') || 'auto';
+      var dark = t === 'dark' || t === 'graphite' || (t === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
+      document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+      if (t === 'graphite') document.documentElement.setAttribute('data-tone', 'graphite');
     })();
   </script>
 </head>

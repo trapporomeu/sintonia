@@ -218,7 +218,8 @@
     return out;
   }
   const user = (id) => (id === ME
-    ? { name: me.name, pal: me.pal ?? 0, status: 'online', note: me.guest ? 'visitante' : '' }
+    ? { name: me.name, handle: me.handle, pal: me.pal ?? 0, about: me.about || '', banner: me.banner ?? null,
+        status: 'online', presence: me.presence || 'online', note: me.guest ? 'visitante' : '' }
     : state.users[id] || { name: 'Alguém', pal: 1, status: 'offline' });
   const first = (name) => name.split(' ')[0];
   const initials = (name) => name.split(/\s+/).filter(Boolean).slice(0, 2).map((p) => p[0]).join('').toUpperCase();
@@ -227,7 +228,8 @@
   function avatar(id, size = '', withStatus = false) {
     const u = user(id);
     const [c1, c2] = PALETTES[(u.pal ?? 0) % PALETTES.length];
-    const st = withStatus ? `<span class="status ${u.status === 'online' ? 'online' : ''}"></span>` : '';
+    const p = u.status !== 'online' || u.presence === 'invisible' ? '' : (u.presence === 'idle' || u.presence === 'dnd') ? u.presence : 'online';
+    const st = withStatus ? `<span class="status ${p}"></span>` : '';
     return `<span class="avatar ${size}" data-user="${id}" style="--c1:${c1};--c2:${c2}">${esc(initials(u.name))}${st}</span>`;
   }
 
@@ -586,10 +588,11 @@
   }
 
   function renderAll() {
-    renderRail(); renderSidebar(); renderMain(); renderMembers(); syncThemeIcon();
+    renderRail(); renderSidebar(); renderMain(); renderMembers();
   }
 
   // ---------- Remoto: carregar e atualizar ----------
+  let bootstrapped = false;
   async function refreshBootstrap() {
     const data = await api('/api/bootstrap');
     me = data.me;
@@ -602,6 +605,14 @@
     state.activeNow = data.activeNow || [];
     normalizeActive();
     const active = channel();
+    if (bootstrapped) {
+      for (const [cid, n] of Object.entries(data.unread || {})) {
+        if (n <= (state.unread[cid] || 0) || (active && active.id === cid && !document.hidden)) continue;
+        const d = state.dms.find((x) => x.id === cid);
+        if (d) notifyMessage(user(d.with).name, 'Mandou uma mensagem', cid);
+      }
+    }
+    bootstrapped = true;
     state.unread = data.unread;
     if (active) delete state.unread[active.id];
     // Eu sempre apareço na sala em que estou, mesmo antes do próximo sinal
@@ -870,24 +881,6 @@
     renderRail(); renderSidebar();
   }
 
-  function findModal() {
-    const people = new Set([...friendIds('friend'), ...state.groups.flatMap((g) => g.members)]);
-    people.delete(ME);
-    for (const id of friendIds('blocked')) people.delete(id);
-    const ids = [...people].sort((a, b) => user(a).name.localeCompare(user(b).name));
-    openModal('Começar conversa', `
-      <label class="field"><span>Com quem?</span><input name="q" autocomplete="off" placeholder="Nome ou usuário" id="find-input"></label>
-      <div class="find-list" id="find-list">
-        ${ids.map((id) => `<button type="button" class="mem pin-item" data-find="${id}" data-name="${esc((user(id).name + ' ' + (user(id).handle || '')).toLowerCase())}">
-          ${avatar(id, 'sm', true)}<span class="mem-text"><strong>${esc(user(id).name)}</strong><small>${relation(id) === 'friend' ? 'Amigo' : 'Do seu grupo'}${user(id).handle ? ` · @${esc(user(id).handle)}` : ''}</small></span></button>`).join('')
-          || '<p class="hint">Adicione amigos ou entre num grupo para começar uma conversa.</p>'}
-      </div>`, null);
-    $('find-input').addEventListener('input', (e) => {
-      const q = e.target.value.trim().toLowerCase();
-      document.querySelectorAll('#find-list [data-find]').forEach((b) => { b.hidden = !!q && !b.dataset.name.includes(q); });
-    });
-  }
-
   // ---------- Navegação ----------
   function selectGroup(gid) {
     state.active.group = gid;
@@ -915,6 +908,10 @@
     (state.messages[cid] ||= []).push(m);
     const d = dmById(cid); if (d) d.lastAt = m.ts;
     const c = channel();
+    const mentioned = text && me.name && text.toLowerCase().includes('@' + first(me.name).toLowerCase());
+    if (author !== ME && (d || mentioned) && (!c || c.id !== cid || document.hidden)) {
+      notifyMessage(d ? user(author).name : `${user(author).name} te mencionou`, text, cid);
+    }
     if (c && cid === c.id && c.type === 'text') {
       renderMessages({ keepScroll: author !== ME, freshId: m.id });
     } else {
@@ -1097,11 +1094,12 @@
     renderSidebar(); renderMain(); renderMembers();
     sendPresence();
     toast(`Você entrou em ${c.name}`);
+    chime('join');
     // Com o LiveKit configurado, o microfone vai para a sala de verdade.
     // Sem ele, o microfone só acende o indicador "falando".
     if (navigator.mediaDevices?.getUserMedia) {
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: micConstraints() });
         if (voice.cid !== cid) { stream.getTracks().forEach((t) => t.stop()); return; }
         voice.mic = stream;
         const ctx = new (window.AudioContext || window.webkitAudioContext)();
@@ -1223,7 +1221,7 @@
     syncMediaButtons();
     save();
     sendPresence();
-    if (!silent) { toast('Você saiu da sala'); renderSidebar(); renderMain(); renderMembers(); }
+    if (!silent) { chime('leave'); toast('Você saiu da sala'); renderSidebar(); renderMain(); renderMembers(); }
   }
 
   function applyMute() {
@@ -1256,7 +1254,7 @@
       old.getTracks().forEach((t) => t.stop());
     } else {
       try {
-        voice.cam = await navigator.mediaDevices.getUserMedia({ video: true });
+        voice.cam = await navigator.mediaDevices.getUserMedia({ video: camConstraints() });
         publishLocal(voice.cam, 'Camera', true);
       } catch { toast('Não deu para abrir a câmera.'); }
     }
@@ -1302,8 +1300,9 @@
   // ---------- Modais ----------
   let modalSubmit = null;
   let modalOpener = null;
-  function openModal(title, html, onSubmit) {
+  function openModal(title, html, onSubmit, cls = '') {
     modalOpener = document.activeElement;
+    $('modal-back').querySelector('.modal').className = 'modal ' + cls;
     $('modal-title').textContent = title;
     $('modal-form').innerHTML = html;
     modalSubmit = onSubmit;
@@ -1409,106 +1408,818 @@
     });
   }
 
-  function groupModal() {
-    const g = group();
-    const owner = g.owner === ME;
-    const link = `${location.origin}${location.pathname.replace(/[^/]*$/, '')}?convite=${g.invite}`;
-    openModal(g.name, `
-      <p class="hint">${MODE === 'remote'
-        ? 'Mande este link para quem você quer no grupo. Quem abrir entra depois de fazer login.'
-        : 'No modo demonstração o link é só ilustrativo: convites precisam do banco conectado.'}</p>
-      <div class="invite-box"><code>${esc(link)}</code><button type="button" class="btn primary" id="copy-invite">Copiar</button></div>
-      <div class="modal-actions split">
-        ${owner
-          ? '<button type="button" class="btn ghost danger" id="delete-group">Apagar grupo</button>'
-          : '<button type="button" class="btn ghost danger" id="leave-group">Sair do grupo</button>'}
-        <button type="button" class="btn ghost" data-close>Fechar</button>
-      </div>`, null);
-    $('copy-invite').onclick = async () => {
-      try { await navigator.clipboard.writeText(link); toast('Link copiado'); } catch { toast('Não deu para copiar. Selecione o link e copie.'); }
-    };
-    const removeLocal = () => {
-      if (voice.cid && findChannel(voice.cid).g?.id === g.id) leaveVoice(true);
-      state.groups = state.groups.filter((x) => x.id !== g.id);
-      state.active.group = HOME; state.active.dm = null;
-      closeModal(); save(); renderAll();
-    };
-    $('leave-group')?.addEventListener('click', async () => {
-      if (!confirm(`Sair de “${g.name}”? Você pode voltar com um convite.`)) return;
-      if (MODE === 'remote' && (await attempt(() => api('/api/groups', { method: 'POST', body: { action: 'leave', groupId: g.id } }))) === undefined) return;
-      removeLocal(); toast(`Você saiu de ${g.name}`);
-    });
-    $('delete-group')?.addEventListener('click', async () => {
-      if (!confirm(`Apagar “${g.name}” para todo mundo? Canais e mensagens somem e não dá para desfazer.`)) return;
-      if (MODE === 'remote' && (await attempt(() => api('/api/groups', { method: 'POST', body: { action: 'delete', groupId: g.id } }))) === undefined) return;
-      removeLocal(); toast('Grupo apagado');
-    });
-  }
-
-  function settingsModal() {
-    const upgrade = MODE === 'remote' && me.guest ? `
-      <div class="upgrade">
-        <strong>Você entrou como visitante</strong>
-        <p class="hint">Crie usuário e senha para entrar de outros aparelhos. Se sair antes disso, não dá para voltar a esta conta.</p>
-        <div class="field-row">
-          <label class="field"><span>Usuário</span><input name="handle" maxlength="32" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="ex.: joao.lima"></label>
-          <label class="field"><span>Senha</span><input name="password" type="password" minlength="6" autocomplete="new-password"></label>
-        </div>
-      </div>` : '';
-    openModal('Seu perfil', `
-      ${upgrade}
-      <label class="field"><span>Nome de exibição</span><input name="name" maxlength="32" required value="${esc(me.name)}"></label>
-      <div class="field"><span>Cor do avatar</span></div>${swatches(me.pal ?? 0)}
-      <div class="modal-actions">
-        <button type="button" class="btn ghost danger" id="logout">${icon('logout-rounded')} Sair</button>
-        <span class="spacer"></span>
-        ${MODE === 'demo' ? '<button type="button" class="btn ghost" id="reset-data">Zerar dados</button>' : ''}
-        <button class="btn primary">Salvar</button>
-      </div>`,
-    async (fd, form) => {
-      const name = String(fd.get('name')).trim();
-      if (!name) return modalError('O nome não pode ficar vazio.');
-      const pal = chosenPal(form);
-      if (MODE === 'remote') {
-        const handle = String(fd.get('handle') || '').trim();
-        const password = String(fd.get('password') || '');
-        if (handle || password) {
-          if (!handle || password.length < 6) return modalError('Para criar a conta, preencha usuário e uma senha de pelo menos 6 caracteres.');
-          const { user: u } = await api('/api/auth', { method: 'POST', body: { action: 'upgrade', handle, password } });
-          me = u;
-          toast('Conta criada. Agora você entra com usuário e senha.');
-        }
-        const { user: u } = await api('/api/auth', { method: 'POST', body: { action: 'profile', name, pal } });
-        me = u;
-      } else {
-        me.name = name;
-        me.pal = pal;
-        localStorage.setItem('roda-user', JSON.stringify(me));
-      }
-      renderAll();
-      toast('Perfil atualizado');
-    });
-    $('logout').onclick = async () => {
-      if (MODE === 'remote' && me.guest && !confirm('Você é visitante. Se sair agora, não consegue voltar para esta conta. Sair mesmo assim?')) return;
-      leaveVoice(true);
-      if (MODE === 'remote') await api('/api/auth', { method: 'POST', body: { action: 'logout' } }).catch(() => {});
-      else localStorage.removeItem('roda-user');
-      location.href = 'index.html?sair=1';
-    };
-    $('reset-data')?.addEventListener('click', () => {
-      if (!confirm('Apagar as mensagens e grupos criados neste navegador e voltar ao começo?')) return;
-      leaveVoice(true);
-      localStorage.removeItem(STORE);
-      location.reload();
-    });
-  }
-
   function pinsModal() {
     const list = (state.messages[channel().id] || []).filter((m) => m.pinned);
     openModal('Mensagens fixadas', list.length
       ? list.map((m) => `<button type="button" class="mem pin-item" data-jump="${m.id}">${avatar(m.author, 'sm')}<span class="mem-text"><strong>${esc(user(m.author).name)}</strong><small>${esc(m.text.slice(0, 80) || 'imagem')}</small></span></button>`).join('')
       : '<p class="hint">Nada fixado aqui ainda. Passe o mouse numa mensagem e use o alfinete.</p>', null);
   }
+
+  // =====================================================================
+  // Telas do mesmo jeito do Ecoa: configurações em tela cheia, menu de
+  // status, guia de tema, busca rápida, seletor de amigos e cartão de perfil.
+  // =====================================================================
+
+  // ---------- Preferências deste aparelho ----------
+  const PREFS = 'roda-prefs';
+  const prefs = { notify: false, sounds: true, mic: '', cam: '', noise: 'basic', hearSelf: false };
+  try { Object.assign(prefs, JSON.parse(localStorage.getItem(PREFS)) || {}); } catch {}
+  const savePrefs = () => localStorage.setItem(PREFS, JSON.stringify(prefs));
+  const myPresence = () => me?.presence || 'online';
+
+  const micConstraints = () => {
+    const filters = prefs.noise !== 'off';
+    const c = { noiseSuppression: filters, echoCancellation: filters, autoGainControl: filters };
+    if (prefs.mic) c.deviceId = { exact: prefs.mic };
+    return c;
+  };
+  const camConstraints = () => (prefs.cam ? { deviceId: { exact: prefs.cam } } : true);
+
+  // Sons curtos feitos na hora (sem arquivos de áudio)
+  let chimeCtx = null;
+  function chime(kind) {
+    if (!prefs.sounds || myPresence() === 'dnd') return;
+    try {
+      chimeCtx ||= new (window.AudioContext || window.webkitAudioContext)();
+      const t = chimeCtx.currentTime;
+      const [f1, f2] = { msg: [880, 1320], join: [523, 784], leave: [784, 523] }[kind] || [660, 660];
+      const o = chimeCtx.createOscillator(); const g = chimeCtx.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(f1, t); o.frequency.linearRampToValueAtTime(f2, t + 0.12);
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.07, t + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.28);
+      o.connect(g).connect(chimeCtx.destination); o.start(t); o.stop(t + 0.3);
+    } catch {}
+  }
+
+  function notifyMessage(title, body, cid) {
+    if (myPresence() === 'dnd') return;
+    chime('msg');
+    if (!prefs.notify || !('Notification' in window) || Notification.permission !== 'granted' || !document.hidden) return;
+    try {
+      const n = new Notification(title, { body: String(body || '').slice(0, 140), icon: 'assets/icons/campfire.png', tag: cid });
+      n.onclick = () => { window.focus(); n.close(); };
+    } catch {}
+  }
+
+  // ---------- Tema ----------
+  const THEMES = [
+    ['light', 'Claro', 'O padrão da Sintonia, fundo claro.'],
+    ['dark', 'Escuro', 'Pedra escura, com a brasa da Sintonia.'],
+    ['graphite', 'Grafite', 'Cinzas neutros, sem tom quente.'],
+    ['auto', 'Automático', 'Segue o tema do sistema.'],
+  ];
+  const themePref = () => localStorage.getItem('roda-theme') || 'auto';
+  function applyTheme(pref) {
+    localStorage.setItem('roda-theme', pref);
+    const dark = pref === 'dark' || pref === 'graphite' || (pref === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
+    const root = document.documentElement;
+    root.setAttribute('data-theme', dark ? 'dark' : 'light');
+    if (pref === 'graphite') root.setAttribute('data-tone', 'graphite'); else root.removeAttribute('data-tone');
+  }
+  matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', () => { if (themePref() === 'auto') applyTheme('auto'); });
+  const themePreview = (t) => (t === 'auto'
+    ? `<span class="theme-preview-split">${themePreview('dark')}${themePreview('light')}</span>`
+    : `<span class="theme-preview tp-${t}"><span class="tp-shell"><i class="tp-rail"></i><i class="tp-side"></i><span class="tp-main"><i class="tp-line long"></i><i class="tp-line"></i><i class="tp-pill"></i></span></span></span>`);
+
+  // ---------- Guia de tema (aparece uma vez) ----------
+  const GUIDE = 'roda-guide-theme';
+  function renderGuide() {
+    const el = $('guide');
+    if (localStorage.getItem(GUIDE)) { el.hidden = true; $('app').classList.remove('guide-open'); return; }
+    const cur = themePref();
+    el.innerHTML = `
+      <div class="guide-head">
+        <h3>Escolha o visual da Sintonia</h3>
+        <button class="icon-btn" data-guide="close" aria-label="Fechar">${icon('multiply')}</button>
+      </div>
+      <p>A Sintonia segue o tema do seu sistema. Toque num tema para experimentar:</p>
+      <div class="guide-themes" role="radiogroup" aria-label="Tema">
+        ${THEMES.map(([id, name]) => `<button type="button" class="guide-theme ${cur === id ? 'active' : ''}" role="radio" aria-checked="${cur === id}" data-theme-pick="${id}">
+          ${themePreview(id)}<span class="guide-theme-name">${name}</span></button>`).join('')}
+      </div>
+      <p class="guide-path">Para mudar depois: ${icon('settings')} engrenagem aqui embaixo, depois <strong>Aparência</strong>.</p>
+      <div class="guide-actions">
+        <button type="button" class="btn ghost" data-guide="open">Abrir Aparência</button>
+        <button type="button" class="btn primary" data-guide="close">Entendi</button>
+      </div>`;
+    el.hidden = false;
+    $('app').classList.add('guide-open');
+  }
+  function closeGuide() { localStorage.setItem(GUIDE, '1'); renderGuide(); }
+
+  // ---------- Menu de contexto (status, grupo) ----------
+  let menuOpener = null;
+  function openMenu(items, anchor, place = 'above') {
+    const m = $('menu');
+    m.innerHTML = items.map((it) => {
+      if (it === '-') return '<div class="menu-divider" role="separator"></div>';
+      return `<button type="button" class="menu-item ${it.danger ? 'danger' : ''}" role="menuitem" data-menu="${it.id}">
+        ${it.dot ? `<span class="status-dot ${it.dot}"></span>` : it.icon ? icon(it.icon) : ''}
+        <span>${esc(it.label)}</span>${it.checked ? `<span class="menu-check">${icon('checkmark')}</span>` : ''}</button>`;
+    }).join('');
+    m._actions = Object.fromEntries(items.filter((it) => it !== '-').map((it) => [it.id, it.run]));
+    m.hidden = false;
+    const r = anchor.getBoundingClientRect();
+    const w = m.offsetWidth, h = m.offsetHeight;
+    let left = Math.min(r.left, innerWidth - w - 8);
+    let top = place === 'above' ? r.top - h - 8 : r.bottom + 6;
+    if (top < 8) top = r.bottom + 6;
+    if (top + h > innerHeight - 8) top = innerHeight - h - 8;
+    m.style.left = Math.max(8, left) + 'px';
+    m.style.top = Math.max(8, top) + 'px';
+    m.style.transformOrigin = place === 'above' ? 'left bottom' : 'left top';
+    m.style.width = place === 'below' ? r.width + 'px' : '';
+    menuOpener = anchor;
+    anchor.setAttribute('aria-expanded', 'true');
+    m.querySelector('.menu-item')?.focus();
+  }
+  function closeMenu() {
+    if ($('menu').hidden) return;
+    $('menu').hidden = true;
+    menuOpener?.setAttribute('aria-expanded', 'false');
+  }
+
+  const PRESENCES = [['online', 'Online'], ['idle', 'Ausente'], ['dnd', 'Não perturbe'], ['invisible', 'Invisível']];
+  function statusMenu() {
+    const cur = myPresence();
+    const dark = document.documentElement.getAttribute('data-theme') === 'dark';
+    openMenu([
+      ...PRESENCES.map(([id, label]) => ({
+        id: 'p-' + id, label, dot: id === 'invisible' ? 'offline' : id, checked: cur === id, run: () => setPresence(id),
+      })),
+      '-',
+      { id: 'theme', label: dark ? 'Tema claro' : 'Tema escuro', icon: dark ? 'sun' : 'crescent-moon', run: () => { applyTheme(dark ? 'light' : 'dark'); renderGuide(); } },
+      ...(me.handle ? [{ id: 'copy', label: 'Copiar nome de usuário', icon: 'copy', run: () => copyText(me.handle, 'Nome de usuário copiado') }] : []),
+    ], $('me-btn'), 'above');
+  }
+
+  async function setPresence(p) {
+    if (MODE === 'remote') {
+      const out = await attempt(() => api('/api/auth', { method: 'POST', body: { action: 'presence', presence: p } }));
+      if (!out) return;
+    }
+    me.presence = p;
+    if (MODE === 'demo') localStorage.setItem('roda-user', JSON.stringify(me));
+    renderAll();
+  }
+
+  async function copyText(text, ok) {
+    try { await navigator.clipboard.writeText(text); toast(ok); } catch { toast('Não deu para copiar. Selecione e copie à mão.'); }
+  }
+
+  function groupMenu() {
+    const g = group();
+    if (!g) return;
+    const owner = g.owner === ME;
+    openMenu([
+      { id: 'invite', label: 'Convidar pessoas', icon: 'invite', run: () => inviteModal() },
+      { id: 'settings', label: 'Configurações do grupo', icon: 'settings', run: () => openSettings('group', 'overview') },
+      { id: 'text', label: 'Criar canal', icon: 'hashtag', run: () => newChannelModal('text') },
+      { id: 'voice', label: 'Criar sala de voz', icon: 'high-volume', run: () => newChannelModal('voice') },
+      '-',
+      owner
+        ? { id: 'delete', label: 'Apagar grupo', icon: 'trash', danger: true, run: () => deleteGroup(g) }
+        : { id: 'leave', label: 'Sair do grupo', icon: 'logout-rounded', danger: true, run: () => leaveGroup(g) },
+    ], $('invite-btn'), 'below');
+  }
+
+  const inviteLink = (g) => `${location.origin}${location.pathname.replace(/[^/]*$/, '')}?convite=${g.invite}`;
+  function inviteModal() {
+    const g = group();
+    const link = inviteLink(g);
+    openModal(`Convide amigos para ${g.name}`, `
+      <p class="hint">${MODE === 'remote'
+        ? 'Mande este link para quem você quer no grupo. Quem abrir entra depois de fazer login.'
+        : 'No modo demonstração o link é só ilustrativo: convites precisam do banco conectado.'}</p>
+      <div class="invite-box"><code>${esc(link)}</code><button type="button" class="btn primary" id="copy-invite">Copiar</button></div>`, null);
+    $('copy-invite').onclick = () => copyText(link, 'Link copiado');
+  }
+
+  function removeGroupLocal(g) {
+    if (voice.cid && findChannel(voice.cid).g?.id === g.id) leaveVoice(true);
+    state.groups = state.groups.filter((x) => x.id !== g.id);
+    state.active.group = HOME; state.active.dm = null;
+    closeModal(); closeSettings(); save(); renderAll();
+  }
+  async function leaveGroup(g) {
+    if (!confirm(`Sair de “${g.name}”? Você pode voltar com um convite.`)) return;
+    if (MODE === 'remote' && (await attempt(() => api('/api/groups', { method: 'POST', body: { action: 'leave', groupId: g.id } }))) === undefined) return;
+    removeGroupLocal(g); toast(`Você saiu de ${g.name}`);
+  }
+  async function deleteGroup(g) {
+    if (!confirm(`Apagar “${g.name}” para todo mundo? Canais e mensagens somem e não dá para desfazer.`)) return;
+    if (MODE === 'remote' && (await attempt(() => api('/api/groups', { method: 'POST', body: { action: 'delete', groupId: g.id } }))) === undefined) return;
+    removeGroupLocal(g); toast('Grupo apagado');
+  }
+
+  async function logout() {
+    if (MODE === 'remote' && me.guest && !confirm('Você é visitante. Se sair agora, não consegue voltar para esta conta. Sair mesmo assim?')) return;
+    leaveVoice(true);
+    if (MODE === 'remote') await api('/api/auth', { method: 'POST', body: { action: 'logout' } }).catch(() => {});
+    else localStorage.removeItem('roda-user');
+    location.href = 'index.html?sair=1';
+  }
+
+  // ---------- Configurações em tela cheia ----------
+  const settings = { kind: 'user', tab: 'account', draft: null, gid: null, test: null };
+  const bannerSwatches = (sel) => `<div class="swatches" role="radiogroup" aria-label="Cor do banner">
+      <button type="button" class="swatch none" role="radio" aria-checked="${sel === null}" data-banner="" aria-label="Sem cor"></button>
+      ${PALETTES.map(([a, b], i) => `<button type="button" class="swatch" role="radio" aria-checked="${sel === i}" data-banner="${i}" style="--c1:${a};--c2:${b}" aria-label="Cor ${i + 1}"></button>`).join('')}
+    </div>`;
+  const palSwatches = (sel, attr = 'data-pal-pick') => `<div class="swatches" role="radiogroup" aria-label="Cor">
+      ${PALETTES.map(([a, b], i) => `<button type="button" class="swatch" role="radio" aria-checked="${sel === i}" ${attr}="${i}" style="--c1:${a};--c2:${b}" aria-label="Cor ${i + 1}"></button>`).join('')}
+    </div>`;
+  const bannerStyle = (b) => (b === null || b === undefined ? '' : `colored" style="--c1:${PALETTES[b][0]};--c2:${PALETTES[b][1]}`);
+
+  function profileCard(id, { draft = null, actions = true } = {}) {
+    const u = { ...user(id), ...(draft || {}) };
+    const av = draft ? avatarFor(u, 'xl') : avatar(id, 'xl', true);
+    const rel = id === ME ? null : relation(id);
+    const relText = { friend: 'Amigos', incoming: 'Pediu sua amizade', outgoing: 'Pedido enviado', blocked: 'Bloqueado' }[rel] || '';
+    const shared = id === ME ? [] : state.groups.filter((g) => g.members.includes(id));
+    return `
+      <div class="profile-banner ${bannerStyle(u.banner)}"></div>
+      <div class="profile-avatar-wrap">${av}</div>
+      <div class="profile-body">
+        <h3>${esc(u.name)}</h3>
+        ${u.handle ? `<div class="muted">@${esc(u.handle)}</div>` : ''}
+        ${relText ? `<span class="pill">${relText}</span>` : ''}
+        ${u.about ? `<section><h4>Sobre mim</h4><p>${esc(u.about)}</p></section>` : ''}
+        ${shared.length ? `<section><h4>Grupos em comum</h4><p>${shared.map((g) => esc(g.name)).join(', ')}</p></section>` : ''}
+        ${!actions ? '' : id === ME
+          ? '<button type="button" class="btn primary block" data-pop="edit">Editar perfil</button>'
+          : `<div class="profile-message"><input data-pop-msg="${id}" placeholder="Mensagem para @${esc(u.handle || first(u.name))}" maxlength="2000" aria-label="Mensagem direta"></div>
+             ${!rel && !me.guest && u.handle ? `<button type="button" class="btn ghost block" data-pop="add" data-user="${id}">Adicionar amigo</button>` : ''}
+             ${rel === 'incoming' ? `<button type="button" class="btn primary block" data-pop="accept" data-user="${id}">Aceitar pedido</button>` : ''}`}
+      </div>`;
+  }
+  // Avatar a partir de um objeto (pré-visualização antes de salvar)
+  function avatarFor(u, size) {
+    const [c1, c2] = PALETTES[(u.pal ?? 0) % PALETTES.length];
+    const p = u.presence === 'invisible' ? '' : (u.presence === 'idle' || u.presence === 'dnd') ? u.presence : 'online';
+    return `<span class="avatar ${size}" style="--c1:${c1};--c2:${c2}">${esc(initials(u.name || '?'))}<span class="status ${p}"></span></span>`;
+  }
+
+  function openSettings(kind = 'user', tab = 'account') {
+    closeMenu(); closePopout(); closeModal();
+    settings.kind = kind; settings.tab = tab; settings.draft = null;
+    settings.gid = kind === 'group' ? group()?.id : null;
+    if (kind === 'group' && !settings.gid) return;
+    $('settings').hidden = false;
+    renderSettings();
+    $('settings-close').focus();
+  }
+  function closeSettings() {
+    if ($('settings').hidden) return;
+    stopMicTest();
+    $('settings').hidden = true;
+    $('save-bar').hidden = true;
+    settings.draft = null;
+  }
+
+  function settingsTabs() {
+    if (settings.kind === 'user') {
+      return [
+        ['h', 'Configurações de usuário'], ['account', 'Minha conta'], ['profile', 'Perfil'],
+        ['h', 'Configurações do app'], ['appearance', 'Aparência'], ['voice', 'Voz e vídeo'], ['notify', 'Notificações'],
+        ['-'], ['logout', 'Sair', 'danger'],
+      ];
+    }
+    const g = state.groups.find((x) => x.id === settings.gid);
+    return [
+      ['h', g?.name || 'Grupo'], ['overview', 'Visão geral'], ['invites', 'Convites'], ['members', 'Membros'],
+      ['-'], g?.owner === ME ? ['delete', 'Apagar grupo', 'danger'] : ['leave', 'Sair do grupo', 'danger'],
+    ];
+  }
+
+  function renderSettings() {
+    $('settings-nav').innerHTML = settingsTabs().map(([id, label, cls]) => {
+      if (id === 'h') return `<h4>${esc(label)}</h4>`;
+      if (id === '-') return '<div class="menu-divider"></div>';
+      return `<button type="button" class="settings-tab ${cls || ''} ${settings.tab === id ? 'active' : ''}" data-stab="${id}" ${settings.tab === id ? 'aria-current="page"' : ''}>${esc(label)}</button>`;
+    }).join('') + `<p class="version">Sintonia v0.2${MODE === 'demo' ? ' · demonstração' : ''}</p>`;
+    const panes = { account: paneAccount, profile: paneProfile, appearance: paneAppearance, voice: paneVoice, notify: paneNotify, overview: paneOverview, invites: paneInvites, members: paneMembers };
+    stopMicTest();
+    $('settings-inner').innerHTML = (panes[settings.tab] || paneAccount)();
+    $('settings-content').scrollTop = 0;
+    syncSaveBar();
+    if (settings.tab === 'voice') fillDevices();
+  }
+
+  function setSettingsTab(id) {
+    if (id === 'logout') return logout();
+    const g = state.groups.find((x) => x.id === settings.gid);
+    if (id === 'delete') return g && deleteGroup(g);
+    if (id === 'leave') return g && leaveGroup(g);
+    if (settings.draft && !confirm('Você tem alterações não salvas. Sair desta aba e perder as mudanças?')) return;
+    settings.tab = id; settings.draft = null;
+    renderSettings();
+  }
+
+  function paneAccount() {
+    const claim = MODE === 'remote' && me.guest ? `
+      <form class="guest-claim" id="guest-claim">
+        <h3>Você entrou como visitante</h3>
+        <p class="muted small">Crie um usuário e senha para entrar de outros aparelhos. Se você sair antes disso, não vai conseguir voltar para esta conta.</p>
+        <div class="guest-claim-fields">
+          <label class="field"><span>Nome de usuário</span><input name="handle" maxlength="32" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="ex.: joao.lima" required></label>
+          <label class="field"><span>Senha</span><input name="password" type="password" minlength="6" autocomplete="new-password" required></label>
+        </div>
+        <p class="form-error" role="alert" hidden></p>
+        <button class="btn primary">Criar usuário e senha</button>
+      </form>` : '';
+    const demo = MODE === 'demo' ? `
+      <h3 class="settings-subtitle">Dados deste navegador</h3>
+      <p class="muted small" style="margin-bottom:12px">No modo demonstração tudo fica salvo só aqui. Zerar apaga grupos e mensagens criados e volta ao exemplo.</p>
+      <button type="button" class="btn ghost danger" data-account="reset">Zerar dados</button>` : '';
+    return `
+      <h2>Minha conta</h2>
+      ${claim}
+      <div class="account-card">
+        <div class="profile-banner ${bannerStyle(me.banner)}"></div>
+        <div class="account-head">
+          ${avatar(ME, 'xl', true)}
+          <div>
+            <h3>${esc(me.name)}</h3>
+            <span class="muted">${me.handle ? '@' + esc(me.handle) : 'sem nome de usuário'}</span>
+          </div>
+          <button type="button" class="btn primary" data-account="edit">Editar perfil</button>
+        </div>
+        <dl class="account-fields">
+          <div><dt>Nome de exibição</dt><dd>${esc(me.name)}</dd></div>
+          <div><dt>Nome de usuário</dt><dd>${me.handle ? '@' + esc(me.handle) : '—'}</dd></div>
+          <div><dt>Tipo de conta</dt><dd>${MODE === 'demo' ? 'Demonstração (só neste navegador)' : me.guest ? 'Visitante' : 'Conta com usuário e senha'}</dd></div>
+        </dl>
+      </div>
+      ${demo}`;
+  }
+
+  function profileDraft() {
+    return settings.draft || { name: me.name, pal: me.pal ?? 0, banner: me.banner ?? null, about: me.about || '' };
+  }
+  function paneProfile() {
+    const d = profileDraft();
+    return `
+      <h2>Perfil</h2>
+      <div class="profile-editor">
+        <form class="profile-fields" id="profile-form" autocomplete="off">
+          <label class="field"><span>Nome de exibição</span><input name="name" maxlength="32" required value="${esc(d.name)}"></label>
+          <div class="field"><span>Cor do avatar</span>${palSwatches(d.pal)}</div>
+          <div class="field"><span>Cor do banner</span>${bannerSwatches(d.banner)}</div>
+          <label class="field"><span>Sobre mim</span>
+            <textarea name="about" maxlength="190" placeholder="Conte um pouco sobre você">${esc(d.about)}</textarea>
+            <span class="char-count" id="about-count">${190 - d.about.length}</span></label>
+        </form>
+        <div class="profile-preview">
+          <span class="muted small">Pré-visualização</span>
+          <div class="profile-popout static" id="profile-preview">${profileCard(ME, { draft: d, actions: false })}</div>
+        </div>
+      </div>`;
+  }
+
+  function paneAppearance() {
+    const cur = themePref();
+    return `
+      <h2>Aparência</h2>
+      <p class="muted">Escolha como a Sintonia aparece neste aparelho.</p>
+      <div class="theme-options" role="radiogroup" aria-label="Tema">
+        ${THEMES.map(([id, name, desc]) => `<button type="button" class="theme-option ${cur === id ? 'active' : ''}" role="radio" aria-checked="${cur === id}" data-theme-pick="${id}">
+          ${themePreview(id)}
+          <span class="theme-option-text"><strong>${name}</strong><span class="muted small">${desc}</span></span>
+          <span class="theme-check">${icon('checkmark')}</span></button>`).join('')}
+      </div>`;
+  }
+
+  function paneVoice() {
+    const card = (id, title, desc) => `<label class="radio-card ${prefs.noise === id ? 'active' : ''}">
+        <input type="radio" name="noise" value="${id}" ${prefs.noise === id ? 'checked' : ''}>
+        <span><strong>${title}</strong><span class="muted small">${desc}</span></span></label>`;
+    return `
+      <h2>Voz e vídeo</h2>
+      <label class="field"><span>Microfone</span><select id="pref-mic"><option value="">Padrão do sistema</option></select></label>
+      <div class="field"><span>Redução de ruído</span>
+        <div class="radio-cards" role="radiogroup" aria-label="Redução de ruído">
+          ${card('basic', 'Básica', 'A do navegador: segura ruído constante e eco, mas deixa passar teclado.')}
+          ${card('off', 'Desligada', 'Som sem filtros, para tocar música ou instrumento.')}
+        </div>
+      </div>
+      <div class="sensitivity">
+        <span class="sensitivity-title">Teste do microfone</span>
+        <p class="muted small">Fale normalmente: a barra mostra o volume que chega na sala.</p>
+        <div class="gate-meter"><div class="gate-fill" id="gate-fill"></div></div>
+        <div class="gate-legend muted small"><span id="gate-status">Teste o microfone para ver o nível</span></div>
+        <div class="mic-test">
+          <button type="button" class="btn soft" id="mic-test-btn">Testar microfone</button>
+          <label class="check-row"><input type="checkbox" id="pref-hear" ${prefs.hearSelf ? 'checked' : ''}><span>Ouvir meu microfone no teste <span class="muted small">(use fone de ouvido)</span></span></label>
+        </div>
+      </div>
+      <label class="field"><span>Câmera</span><select id="pref-cam"><option value="">Padrão do sistema</option></select></label>
+      <p class="muted small">Os nomes dos aparelhos aparecem depois que você deixa o navegador usar o microfone ou a câmera. A troca vale na próxima vez que você entrar numa sala.</p>
+      <h3 class="settings-subtitle">Atalhos</h3>
+      <ul class="shortcut-list">
+        <li><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd><span>Silenciar / ativar microfone</span></li>
+        <li><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd><span>Desligar / ligar áudio</span></li>
+        <li><kbd>Ctrl</kbd>+<kbd>K</kbd><span>Busca rápida</span></li>
+      </ul>`;
+  }
+
+  function paneNotify() {
+    const denied = 'Notification' in window && Notification.permission === 'denied';
+    const unsupported = !('Notification' in window);
+    return `
+      <h2>Notificações</h2>
+      <label class="toggle-row ${unsupported ? 'disabled' : ''}">
+        <span><strong>Notificações na área de trabalho</strong><span class="muted small">Avisa quando alguém te menciona ou manda mensagem direta e a Sintonia está em segundo plano.</span></span>
+        <input type="checkbox" class="switch" id="pref-notify" ${prefs.notify && !denied ? 'checked' : ''} ${unsupported ? 'disabled' : ''}>
+      </label>
+      ${denied ? '<p class="form-error">O navegador está bloqueando notificações deste site. Libere nas configurações do navegador.</p>' : ''}
+      ${unsupported ? '<p class="form-error">Este navegador não mostra notificações.</p>' : ''}
+      <label class="toggle-row">
+        <span><strong>Sons</strong><span class="muted small">Sons de mensagem, entrada e saída de salas de voz.</span></span>
+        <input type="checkbox" class="switch" id="pref-sounds" ${prefs.sounds ? 'checked' : ''}>
+      </label>
+      <p class="muted small" style="margin-top:14px">No modo “Não perturbe” nenhuma notificação aparece e nenhum som toca.</p>`;
+  }
+
+  // --- Grupo ---
+  const settingsGroup = () => state.groups.find((x) => x.id === settings.gid);
+  function paneOverview() {
+    const g = settingsGroup(); if (!g) return '';
+    const owner = g.owner === ME;
+    const d = settings.draft || { name: g.name, pal: g.pal ?? 0 };
+    const [c1, c2] = PALETTES[(d.pal ?? 0) % PALETTES.length];
+    return `
+      <h2>Visão geral do grupo</h2>
+      <div class="overview">
+        <div class="overview-icon"><span class="group-icon" id="group-icon-prev" style="--c1:${c1};--c2:${c2}">${esc(initials(d.name || '?'))}</span></div>
+        <form class="profile-fields" id="group-form" autocomplete="off">
+          <label class="field"><span>Nome do grupo</span><input name="name" maxlength="40" required value="${esc(d.name)}" ${owner ? '' : 'disabled'}></label>
+          <div class="field"><span>Cor do grupo</span>${owner ? palSwatches(d.pal, 'data-gpal-pick') : '<span class="muted small">Só quem criou o grupo pode mudar.</span>'}</div>
+        </form>
+      </div>`;
+  }
+  function paneInvites() {
+    const g = settingsGroup(); if (!g) return '';
+    const link = inviteLink(g);
+    return `
+      <h2>Convites</h2>
+      <p class="muted">${MODE === 'remote'
+        ? 'Quem abrir este link entra no grupo depois de fazer login. O link vale até o grupo ser apagado.'
+        : 'No modo demonstração o link é só ilustrativo: convites precisam do banco conectado.'}</p>
+      <div class="copy-row"><input readonly value="${esc(link)}" aria-label="Link de convite" id="invite-link"><button type="button" class="btn primary" data-copy-invite>Copiar</button></div>`;
+  }
+  function paneMembers() {
+    const g = settingsGroup(); if (!g) return '';
+    const owner = g.owner === ME;
+    const ids = [...g.members].sort((a, b) => (a === g.owner ? -1 : b === g.owner ? 1 : user(a).name.localeCompare(user(b).name)));
+    return `
+      <h2>Membros</h2>
+      <h3 class="section-title"><span>Membros do grupo</span><span class="count">${ids.length}</span></h3>
+      <div class="member-table">
+        ${ids.map((id) => `<div class="member-table-row" data-user="${id}">
+          ${avatar(id, 'sm', true)}
+          <span class="mem-text"><strong>${esc(id === ME ? user(id).name + ' (você)' : user(id).name)}${id === g.owner ? icon('crown') : ''}</strong>
+            <small>${user(id).handle ? '@' + esc(user(id).handle) : ''}</small></span>
+          ${owner && id !== ME ? `<button type="button" class="btn ghost danger" data-kick="${id}">Remover</button>` : ''}
+        </div>`).join('')}
+      </div>`;
+  }
+
+  // Barra "alterações não salvas"
+  function syncSaveBar() { $('save-bar').hidden = !settings.draft; }
+  function markDraft(patch) {
+    const base = settings.tab === 'profile' ? profileDraft()
+      : (settings.draft || { name: settingsGroup().name, pal: settingsGroup().pal ?? 0 });
+    settings.draft = { ...base, ...patch };
+    syncSaveBar();
+    if (settings.tab === 'profile') {
+      $('profile-preview').innerHTML = profileCard(ME, { draft: settings.draft, actions: false });
+      $('about-count').textContent = String(190 - settings.draft.about.length);
+    } else {
+      const ic = $('group-icon-prev');
+      const [c1, c2] = PALETTES[settings.draft.pal % PALETTES.length];
+      ic.style.setProperty('--c1', c1); ic.style.setProperty('--c2', c2);
+      ic.textContent = initials(settings.draft.name || '?');
+    }
+  }
+
+  async function applyDraft() {
+    const d = settings.draft;
+    if (!d) return;
+    const btn = $('save-apply'); btn.disabled = true;
+    try {
+      if (settings.tab === 'profile') {
+        const name = d.name.trim();
+        if (!name) return toast('O nome não pode ficar vazio.');
+        if (MODE === 'remote') {
+          const { user: u } = await api('/api/auth', { method: 'POST', body: { action: 'profile', name, pal: d.pal, about: d.about, banner: d.banner } });
+          me = { ...me, ...u };
+        } else {
+          Object.assign(me, { name, pal: d.pal, about: d.about.trim(), banner: d.banner });
+          localStorage.setItem('roda-user', JSON.stringify(me));
+        }
+        toast('Perfil atualizado');
+      } else {
+        const g = settingsGroup();
+        const name = d.name.trim();
+        if (!name) return toast('O grupo precisa de um nome.');
+        if (MODE === 'remote') await api('/api/groups', { method: 'POST', body: { action: 'update', groupId: g.id, name, pal: d.pal } });
+        g.name = name; g.pal = d.pal;
+        save();
+        toast('Grupo atualizado');
+      }
+      settings.draft = null;
+      renderSettings(); renderAll();
+    } catch (err) {
+      toast(err.message || 'Não deu para salvar.');
+    } finally { btn.disabled = false; }
+  }
+
+  async function fillDevices() {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    const list = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+    const fill = (sel, kind, cur) => {
+      if (!sel) return;
+      const devs = list.filter((d) => d.kind === kind && d.deviceId && d.deviceId !== 'default');
+      sel.innerHTML = '<option value="">Padrão do sistema</option>' + devs.map((d, i) =>
+        `<option value="${esc(d.deviceId)}" ${d.deviceId === cur ? 'selected' : ''}>${esc(d.label || (kind === 'audioinput' ? 'Microfone ' : 'Câmera ') + (i + 1))}</option>`).join('');
+    };
+    fill($('pref-mic'), 'audioinput', prefs.mic);
+    fill($('pref-cam'), 'videoinput', prefs.cam);
+  }
+
+  function stopMicTest() {
+    const t = settings.test;
+    if (!t) return;
+    cancelAnimationFrame(t.raf);
+    t.stream.getTracks().forEach((x) => x.stop());
+    t.ctx.close().catch(() => {});
+    settings.test = null;
+    const b = $('mic-test-btn'); if (b) b.textContent = 'Testar microfone';
+    const f = $('gate-fill'); if (f) f.style.width = '0';
+    const s = $('gate-status'); if (s) s.textContent = 'Teste o microfone para ver o nível';
+  }
+  async function startMicTest() {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: micConstraints() });
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const src = ctx.createMediaStreamSource(stream);
+      const an = ctx.createAnalyser(); an.fftSize = 512;
+      src.connect(an);
+      if (prefs.hearSelf) src.connect(ctx.destination);
+      const buf = new Uint8Array(an.fftSize);
+      settings.test = { stream, ctx, raf: 0 };
+      $('mic-test-btn').textContent = 'Parar teste';
+      fillDevices();
+      const loop = () => {
+        if (!settings.test) return;
+        an.getByteTimeDomainData(buf);
+        let sum = 0; for (const v of buf) { const x = (v - 128) / 128; sum += x * x; }
+        const rms = Math.sqrt(sum / buf.length);
+        const pct = Math.min(100, Math.round(rms * 400));
+        $('gate-fill').style.width = pct + '%';
+        $('gate-status').textContent = pct > 10 ? 'Chegando som' : 'Silêncio';
+        settings.test.raf = requestAnimationFrame(loop);
+      };
+      loop();
+    } catch {
+      toast('Sem acesso ao microfone. Libere nas permissões do navegador.');
+    }
+  }
+
+  function bindSettings() {
+    $('settings-close').addEventListener('click', () => {
+      if (settings.draft && !confirm('Você tem alterações não salvas. Fechar e perder as mudanças?')) return;
+      closeSettings();
+    });
+    $('settings-nav').addEventListener('click', (e) => {
+      const t = e.target.closest('[data-stab]');
+      if (t) setSettingsTab(t.dataset.stab);
+    });
+    $('save-reset').addEventListener('click', () => { settings.draft = null; renderSettings(); });
+    $('save-apply').addEventListener('click', applyDraft);
+
+    const inner = $('settings-inner');
+    inner.addEventListener('click', async (e) => {
+      const tp = e.target.closest('[data-theme-pick]');
+      if (tp) { applyTheme(tp.dataset.themePick); renderSettings(); renderGuide(); return; }
+      const acc = e.target.closest('[data-account]')?.dataset.account;
+      if (acc === 'edit') return setSettingsTab('profile');
+      if (acc === 'reset') {
+        if (!confirm('Apagar as mensagens e grupos criados neste navegador e voltar ao começo?')) return;
+        leaveVoice(true); localStorage.removeItem(STORE); location.reload(); return;
+      }
+      const pp = e.target.closest('[data-pal-pick]');
+      if (pp) { markDraft({ pal: +pp.dataset.palPick }); pp.parentElement.querySelectorAll('.swatch').forEach((s) => s.setAttribute('aria-checked', String(s === pp))); return; }
+      const bp = e.target.closest('[data-banner]');
+      if (bp) { markDraft({ banner: bp.dataset.banner === '' ? null : +bp.dataset.banner }); bp.parentElement.querySelectorAll('.swatch').forEach((s) => s.setAttribute('aria-checked', String(s === bp))); return; }
+      const gp = e.target.closest('[data-gpal-pick]');
+      if (gp) { markDraft({ pal: +gp.dataset.gpalPick }); gp.parentElement.querySelectorAll('.swatch').forEach((s) => s.setAttribute('aria-checked', String(s === gp))); return; }
+      if (e.target.closest('[data-copy-invite]')) return copyText($('invite-link').value, 'Link copiado');
+      if (e.target.id === 'mic-test-btn') return settings.test ? stopMicTest() : startMicTest();
+      const k = e.target.closest('[data-kick]');
+      if (k) {
+        const g = settingsGroup(); const id = k.dataset.kick;
+        if (!confirm(`Remover ${user(id).name} de “${g.name}”? A pessoa pode voltar com um convite.`)) return;
+        if (MODE === 'remote' && (await attempt(() => api('/api/groups', { method: 'POST', body: { action: 'kick', groupId: g.id, userId: id } }))) === undefined) return;
+        g.members = g.members.filter((x) => x !== id);
+        save(); renderSettings(); renderMembers();
+        toast(`${first(user(id).name)} saiu do grupo`);
+      }
+    });
+    inner.addEventListener('input', (e) => {
+      const f = e.target.closest('#profile-form, #group-form');
+      if (f && (e.target.name === 'name' || e.target.name === 'about')) markDraft({ [e.target.name]: e.target.value });
+    });
+    inner.addEventListener('change', async (e) => {
+      const t = e.target;
+      if (t.name === 'noise') {
+        prefs.noise = t.value; savePrefs();
+        inner.querySelectorAll('.radio-card').forEach((c) => c.classList.toggle('active', c.contains(t)));
+        if (settings.test) { stopMicTest(); startMicTest(); }
+      }
+      if (t.id === 'pref-mic') { prefs.mic = t.value; savePrefs(); if (settings.test) { stopMicTest(); startMicTest(); } }
+      if (t.id === 'pref-cam') { prefs.cam = t.value; savePrefs(); }
+      if (t.id === 'pref-hear') { prefs.hearSelf = t.checked; savePrefs(); if (settings.test) { stopMicTest(); startMicTest(); } }
+      if (t.id === 'pref-sounds') { prefs.sounds = t.checked; savePrefs(); if (t.checked) chime('msg'); }
+      if (t.id === 'pref-notify') {
+        if (t.checked && Notification.permission !== 'granted') {
+          const p = await Notification.requestPermission().catch(() => 'denied');
+          if (p !== 'granted') { prefs.notify = false; savePrefs(); return renderSettings(); }
+        }
+        prefs.notify = t.checked; savePrefs();
+      }
+    });
+    inner.addEventListener('submit', async (e) => {
+      if (e.target.id !== 'guest-claim') return;
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const err = e.target.querySelector('.form-error');
+      const btn = e.target.querySelector('.btn.primary'); btn.disabled = true;
+      try {
+        const { user: u } = await api('/api/auth', { method: 'POST', body: { action: 'upgrade', handle: String(fd.get('handle')).trim(), password: String(fd.get('password')) } });
+        me = { ...me, ...u };
+        toast('Conta criada. Agora você entra com usuário e senha.');
+        renderSettings(); renderAll();
+      } catch (ex) {
+        err.textContent = ex.message; err.hidden = false;
+      } finally { btn.disabled = false; }
+    });
+  }
+
+  // ---------- Busca rápida (Ctrl+K) ----------
+  let qsIndex = 0;
+  function quickTargets() {
+    const out = [];
+    for (const g of state.groups) {
+      out.push({ kind: 'group', label: g.name, sub: 'Grupo', g, key: '*' });
+      for (const c of g.channels) out.push({ kind: c.type, label: c.name, sub: g.name, g, c, key: '#' });
+    }
+    for (const d of state.dms) out.push({ kind: 'dm', label: user(d.with).name, sub: user(d.with).handle ? '@' + user(d.with).handle : 'Conversa', d, key: '@' });
+    const dmWith = new Set(state.dms.map((d) => d.with));
+    for (const id of friendIds('friend')) if (!dmWith.has(id)) out.push({ kind: 'friend', label: user(id).name, sub: 'Amigo', id, key: '@' });
+    return out;
+  }
+  function quickSwitcher() {
+    closeMenu(); closePopout();
+    openModal('', `
+      <input class="qs-input" id="qs-input" placeholder="Para onde você quer ir?" autocomplete="off" aria-label="Buscar canais, conversas e grupos">
+      <div class="qs-results" id="qs-results" role="listbox"></div>
+      <p class="qs-hint">Dica: comece com <code>#</code> para canais, <code>@</code> para conversas ou <code>*</code> para grupos.</p>`, null, 'quick-switcher no-title');
+    const input = $('qs-input');
+    const draw = () => {
+      let q = input.value.trim().toLowerCase();
+      let key = null;
+      if (q && '#@*'.includes(q[0])) { key = q[0]; q = q.slice(1).trim(); }
+      let items = quickTargets().filter((t) => (!key || t.key === key) && (!q || t.label.toLowerCase().includes(q) || (t.sub || '').toLowerCase().includes(q)));
+      if (!q && !key) items = items.filter((t) => t.kind === 'dm' || t.kind === 'text' || t.kind === 'voice').slice(0, 8);
+      items = items.slice(0, 30);
+      qsIndex = Math.min(qsIndex, Math.max(0, items.length - 1));
+      $('qs-results')._items = items;
+      $('qs-results').innerHTML = items.length ? items.map((t, i) => {
+        const lead = t.kind === 'group'
+          ? `<span class="qs-group" style="--c1:${PALETTES[(t.g.pal ?? 0) % 8][0]};--c2:${PALETTES[(t.g.pal ?? 0) % 8][1]}">${esc(initials(t.g.name))}</span>`
+          : t.kind === 'text' ? icon('hashtag') : t.kind === 'voice' ? icon('high-volume')
+          : avatar(t.kind === 'dm' ? t.d.with : t.id, 'xs');
+        return `<button type="button" class="qs-item ${i === qsIndex ? 'active' : ''}" role="option" aria-selected="${i === qsIndex}" data-qs="${i}">${lead}<span>${esc(t.label)}</span><span class="muted">${esc(t.sub || '')}</span></button>`;
+      }).join('') : '<p class="qs-empty">Nada encontrado.</p>';
+    };
+    input.addEventListener('input', () => { qsIndex = 0; draw(); });
+    input.addEventListener('keydown', (e) => {
+      const items = $('qs-results')._items || [];
+      if (e.key === 'ArrowDown') { e.preventDefault(); qsIndex = (qsIndex + 1) % Math.max(1, items.length); draw(); }
+      if (e.key === 'ArrowUp') { e.preventDefault(); qsIndex = (qsIndex - 1 + items.length) % Math.max(1, items.length); draw(); }
+      if (e.key === 'Enter') { e.preventDefault(); if (items[qsIndex]) goQuick(items[qsIndex]); }
+    });
+    qsIndex = 0; draw();
+    setTimeout(() => input.focus(), 30);
+  }
+  function goQuick(t) {
+    closeModal();
+    if (t.kind === 'group') return selectGroup(t.g.id);
+    if (t.kind === 'dm') return selectHome(t.d.id);
+    if (t.kind === 'friend') return openDm(t.id);
+    state.active.group = t.g.id;
+    selectChannel(t.c.id);
+  }
+
+  // ---------- Selecionar amigo (nova conversa) ----------
+  function friendPicker() {
+    const ids = friendIds('friend').sort((a, b) => user(a).name.localeCompare(user(b).name));
+    openModal('Selecionar amigos', `
+      <p class="muted-center">Escolha com quem você quer conversar.</p>
+      <input class="filter-input" id="pick-filter" placeholder="Digite o nome de um amigo" autocomplete="off" aria-label="Filtrar amigos">
+      <div class="friend-picker" id="pick-list">
+        ${ids.map((id) => `<label class="friend-pick" data-name="${esc((user(id).name + ' ' + (user(id).handle || '')).toLowerCase())}">
+          ${avatar(id, 'sm', true)}<span class="mem-text"><strong>${esc(user(id).name)}</strong><small>${user(id).handle ? '@' + esc(user(id).handle) : ''}</small></span>
+          <input type="radio" name="pick" value="${id}"></label>`).join('') || '<p class="hint">Nenhum amigo disponível. Adicione alguém na página Amigos.</p>'}
+      </div>
+      <div class="modal-actions"><button class="btn primary block" ${ids.length ? '' : 'disabled'}>Abrir conversa</button></div>`,
+    async (fd) => {
+      const id = fd.get('pick');
+      if (!id) return modalError('Escolha um amigo.');
+      closeModal(); openDm(String(id));
+      return false;
+    });
+    $('pick-filter').addEventListener('input', (e) => {
+      const q = e.target.value.trim().toLowerCase();
+      document.querySelectorAll('#pick-list .friend-pick').forEach((l) => { l.hidden = !!q && !l.dataset.name.includes(q); });
+    });
+  }
+
+  // ---------- Cartão de perfil ----------
+  let popoutFor = null;
+  function openPopout(id, anchor) {
+    closeMenu();
+    const p = $('popout');
+    if (!p.hidden && popoutFor === id) return closePopout();
+    popoutFor = id;
+    p.innerHTML = profileCard(id);
+    p.hidden = false;
+    const r = anchor.getBoundingClientRect();
+    const w = p.offsetWidth, h = p.offsetHeight;
+    let left = r.left - w - 12;
+    if (left < 8) left = Math.min(r.right + 12, innerWidth - w - 8);
+    let top = Math.min(Math.max(8, r.top - 20), innerHeight - h - 8);
+    p.style.left = Math.max(8, left) + 'px';
+    p.style.top = Math.max(8, top) + 'px';
+    p.querySelector('input, button')?.focus({ preventScroll: true });
+  }
+  function closePopout() {
+    if ($('popout').hidden) return;
+    $('popout').hidden = true; popoutFor = null;
+  }
+  function bindPopout() {
+    $('popout').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-pop]');
+      if (!b) return;
+      const a = b.dataset.pop;
+      closePopout();
+      if (a === 'edit') return openSettings('user', 'profile');
+      if (a === 'accept') return friendAction('accept', b.dataset.user);
+      if (a === 'add') {
+        friendTab = 'add'; selectHome(null);
+        const inp = $('friends-list').querySelector('input');
+        if (inp) { inp.value = user(b.dataset.user).handle || ''; sendFriendRequest($('add-friend-form')); }
+      }
+    });
+    $('popout').addEventListener('keydown', async (e) => {
+      const inp = e.target.closest('[data-pop-msg]');
+      if (!inp || e.key !== 'Enter' || !inp.value.trim()) return;
+      e.preventDefault();
+      const id = inp.dataset.popMsg; const text = inp.value.trim();
+      closePopout();
+      await openDm(id);
+      const d = state.dms.find((x) => x.with === id);
+      if (d) await attempt(() => postMessage(d.id, text));
+    });
+  }
+
+  // Clique fora fecha menu e cartão
+  document.addEventListener('mousedown', (e) => {
+    if (!$('menu').hidden && !e.target.closest('#menu') && !e.target.closest('[aria-expanded="true"]')) closeMenu();
+    if (!$('popout').hidden && !e.target.closest('#popout') && !e.target.closest('[data-user]')) closePopout();
+  });
+  $('menu').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-menu]');
+    if (!b) return;
+    const run = $('menu')._actions?.[b.dataset.menu];
+    closeMenu();
+    run?.();
+  });
+  $('menu').addEventListener('keydown', (e) => {
+    const items = [...$('menu').querySelectorAll('.menu-item')];
+    const i = items.indexOf(document.activeElement);
+    if (e.key === 'ArrowDown') { e.preventDefault(); items[(i + 1) % items.length]?.focus(); }
+    if (e.key === 'ArrowUp') { e.preventDefault(); items[(i - 1 + items.length) % items.length]?.focus(); }
+  });
+  $('guide').addEventListener('click', (e) => {
+    const tp = e.target.closest('[data-theme-pick]');
+    if (tp) { applyTheme(tp.dataset.themePick); renderGuide(); return; }
+    const a = e.target.closest('[data-guide]')?.dataset.guide;
+    if (a === 'close') closeGuide();
+    if (a === 'open') { closeGuide(); openSettings('user', 'appearance'); }
+  });
 
   // ---------- Diversos ----------
   let toastTimer;
@@ -1526,11 +2237,6 @@
     i.style.height = Math.min(i.scrollHeight, 180) + 'px';
   }
   function updateSend() { $('send-btn').disabled = !$('input').value.trim(); }
-
-  function syncThemeIcon() {
-    const dark = document.documentElement.getAttribute('data-theme') === 'dark';
-    $('theme-icon').style.setProperty('--src', `url(${ICON(dark ? 'sun' : 'crescent-moon')})`);
-  }
 
   function openDrawer() { $('app').classList.add('drawer'); }
   function closeDrawer() { $('app').classList.remove('drawer'); }
@@ -1588,7 +2294,7 @@
     $('channels').addEventListener('click', (e) => {
       const nc = e.target.closest('[data-new-channel]');
       if (nc) return newChannelModal(nc.dataset.newChannel);
-      if (e.target.closest('[data-new-dm]')) return findModal();
+      if (e.target.closest('[data-new-dm]')) return friendPicker();
       if (e.target.closest('[data-friends]')) return selectHome(null);
       const dm = e.target.closest('[data-dm]');
       if (dm) return selectHome(dm.dataset.dm);
@@ -1602,7 +2308,7 @@
       if (c?.type === 'voice') joinVoice(c.id);
     });
 
-    $('find-btn').addEventListener('click', findModal);
+    $('find-btn').addEventListener('click', quickSwitcher);
     $('friend-tabs').addEventListener('click', (e) => {
       const t = e.target.closest('[data-tab]');
       if (!t) return;
@@ -1632,8 +2338,7 @@
       if (sp) { sp.classList.toggle('open'); return; }
       const who = e.target.closest('[data-user]');
       if (who && !e.target.closest('.reply-ref')) {
-        const id = who.dataset.user;
-        if (id !== ME) insertAtCursor('@' + first(user(id).name) + ' ');
+        openPopout(who.dataset.user, who);
         return;
       }
       if (!art) return;
@@ -1675,10 +2380,7 @@
       }
       const m = e.target.closest('.mem');
       if (!m) return;
-      const id = m.dataset.user;
-      if (id === ME) return settingsModal();
-      const c = channel();
-      if (c && c.type === 'text') insertAtCursor('@' + first(user(id).name) + ' ');
+      openPopout(m.dataset.user, m);
     });
 
     $('composer').addEventListener('submit', (e) => { e.preventDefault(); send(); });
@@ -1722,18 +2424,13 @@
 
     $('mic-btn').addEventListener('click', toggleMute);
     $('deaf-btn').addEventListener('click', toggleDeaf);
-    $('settings-btn').addEventListener('click', settingsModal);
-    $('me-btn').addEventListener('click', settingsModal);
-    $('invite-btn').addEventListener('click', groupModal);
+    $('settings-btn').addEventListener('click', () => { if (!$('guide').hidden) closeGuide(); openSettings('user', 'account'); });
+    $('me-btn').addEventListener('click', () => ($('menu').hidden ? statusMenu() : closeMenu()));
+    $('invite-btn').addEventListener('click', () => ($('menu').hidden ? groupMenu() : closeMenu()));
+    bindSettings();
+    bindPopout();
     $('pins-btn').addEventListener('click', pinsModal);
     $('members-btn').addEventListener('click', () => { state.showMembers = !state.showMembers; save(); renderHeader(); });
-    $('theme-btn').addEventListener('click', () => {
-      const root = document.documentElement;
-      const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
-      root.setAttribute('data-theme', next);
-      localStorage.setItem('roda-theme', next);
-      syncThemeIcon();
-    });
 
     $('join-btn').addEventListener('click', () => joinVoice(channel().id));
     $('ctrl-mic').addEventListener('click', toggleMute);
@@ -1787,8 +2484,15 @@
     });
 
     document.addEventListener('keydown', (e) => {
+      const k = (e.key || '').toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && k === 'k') { e.preventDefault(); return quickSwitcher(); }
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && k === 'm') { e.preventDefault(); return toggleMute(); }
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && k === 'd') { e.preventDefault(); return toggleDeaf(); }
       if (e.key !== 'Escape') return;
-      if (!$('modal-back').hidden) closeModal();
+      if (!$('menu').hidden) { closeMenu(); menuOpener?.focus(); }
+      else if (!$('popout').hidden) closePopout();
+      else if (!$('modal-back').hidden) closeModal();
+      else if (!$('settings').hidden) $('settings-close').click();
       else if (!$('emoji-pop').hidden) $('emoji-pop').hidden = true;
       else closeDrawer();
     });
@@ -1803,7 +2507,6 @@
   // ---------- Início ----------
   async function boot() {
     bindEvents();
-    syncThemeIcon();
 
     let health = null;
     try {
@@ -1868,6 +2571,7 @@
     save();
     $('app').classList.remove('loading');
     renderAll();
+    renderGuide();
     updateSend();
     if (me.guest && !sessionStorage.getItem('roda-guest-hint') && !$('toast').classList.contains('show')) {
       sessionStorage.setItem('roda-guest-hint', '1');

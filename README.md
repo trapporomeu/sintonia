@@ -54,6 +54,7 @@ Abre em http://localhost:5173. Lê o `.env` se existir; sem ele, modo demonstra�
 
 - `db/migrations/001_init.sql`: tabelas (pode rodar de novo sem estragar nada)
 - `db/migrations/002_amigos_e_conversas.sql`: amigos, bloqueios e conversas diretas (rode `npm run db:migrate` de novo se o banco já existia)
+- `db/migrations/003_perfil_e_status.sql`: "Sobre mim", cor do banner e status (Online, Ausente, Não perturbe, Invisível)
 - `scripts/migrate.mjs`: aplica as migrações que faltam e registra em `schema_migrations`
 - `scripts/check-db.mjs`: testa a conexão e lista as tabelas
 - `lib/db.js`: lê a conexão só de `DATABASE_URL` / `POSTGRES_URL`

@@ -1,11 +1,11 @@
 // GET  /api/auth                    -> { user } (null se não entrou)
-// POST /api/auth { action, ... }    -> signup | login | guest | upgrade | profile | logout
+// POST /api/auth { action, ... }    -> signup | login | guest | upgrade | profile | presence | logout
 import { randomBytes } from 'node:crypto';
 import { getSql } from '../lib/db.js';
 import { route, send, readJson, text, HttpError } from '../lib/http.js';
 import {
   hashPassword, verifyPassword, createSession, destroySession,
-  currentUser, requireUser, publicUser,
+  currentUser, requireUser, publicUser, PROFILE_COLS,
 } from '../lib/auth.js';
 
 const HANDLE = /^[a-z0-9._-]{2,32}$/;
@@ -86,11 +86,39 @@ const actions = {
     const sql = getSql();
     const me = await requireUser(req);
     const name = text(body.name, { field: 'o nome', max: 32 });
-    const [user] = await sql`
-      update users set display_name = ${name}, palette = ${palette(body.pal)}
-      where id = ${me.id}
-      returning id, handle, display_name, is_guest, palette`;
-    send(res, 200, { user: publicUser(user) });
+    const pal = palette(body.pal);
+    const about = typeof body.about === 'string' ? body.about.trim().slice(0, 190) : null;
+    const banner = Number.isInteger(body.banner) && body.banner >= 0 && body.banner <= 7 ? body.banner : null;
+    const extras = about !== null || body.banner !== undefined;
+    try {
+      const [user] = extras
+        ? await sql`
+            update users u set display_name = ${name}, palette = ${pal},
+              about = coalesce(${about}, u.about), banner = ${banner}
+            where id = ${me.id}
+            returning id, handle, display_name, is_guest, palette, about, banner, presence`
+        : await sql`
+            update users u set display_name = ${name}, palette = ${pal}
+            where id = ${me.id}
+            returning id, handle, display_name, is_guest, palette, ${sql.unsafe(PROFILE_COLS)}`;
+      send(res, 200, { user: publicUser(user) });
+    } catch (err) {
+      if (err.code !== '42703') throw err;
+      throw new HttpError(503, 'migration_missing', 'Falta atualizar o banco: rode npm run db:migrate para salvar "Sobre mim" e o banner.');
+    }
+  },
+
+  async presence(req, res, body) {
+    const sql = getSql();
+    const me = await requireUser(req);
+    const presence = ['online', 'idle', 'dnd', 'invisible'].includes(body.presence) ? body.presence : 'online';
+    try {
+      await sql`update users set presence = ${presence} where id = ${me.id}`;
+    } catch (err) {
+      if (err.code !== '42703') throw err;
+      throw new HttpError(503, 'migration_missing', 'Falta atualizar o banco: rode npm run db:migrate para mudar o status.');
+    }
+    send(res, 200, { presence });
   },
 
   async logout(req, res) {

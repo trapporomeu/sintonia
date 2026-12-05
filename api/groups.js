@@ -3,6 +3,8 @@
 // POST /api/groups { action: "join", code }
 // POST /api/groups { action: "leave", groupId }   -> dono não sai; dono apaga
 // POST /api/groups { action: "delete", groupId }  -> só o dono
+// POST /api/groups { action: "update", groupId, name, pal }  -> só o dono
+// POST /api/groups { action: "kick", groupId, userId }       -> só o dono
 import { randomBytes } from 'node:crypto';
 import { getSql } from '../lib/db.js';
 import { route, send, readJson, query, text, uuid, HttpError } from '../lib/http.js';
@@ -51,6 +53,31 @@ const actions = {
     await sql.transaction([
       sql`delete from voice_presence where user_id = ${me.id} and channel_id in (select id from channels where group_id = ${groupId})`,
       sql`delete from group_members where group_id = ${groupId} and user_id = ${me.id}`,
+    ]);
+    return { status: 200, body: { ok: true } };
+  },
+
+  async update(me, body) {
+    const sql = getSql();
+    const groupId = uuid(body.groupId, 'grupo');
+    const { role } = await requireMembership(me.id, groupId);
+    if (role !== 'owner') throw new HttpError(403, 'forbidden', 'Só o dono pode mudar o grupo.');
+    const name = text(body.name, { field: 'o nome do grupo', max: 40 });
+    const pal = Number.isInteger(body.pal) && body.pal >= 0 && body.pal <= 7 ? body.pal : 0;
+    await sql`update groups set name = ${name}, palette = ${pal} where id = ${groupId}`;
+    return { status: 200, body: { ok: true } };
+  },
+
+  async kick(me, body) {
+    const sql = getSql();
+    const groupId = uuid(body.groupId, 'grupo');
+    const userId = uuid(body.userId, 'pessoa');
+    const { role } = await requireMembership(me.id, groupId);
+    if (role !== 'owner') throw new HttpError(403, 'forbidden', 'Só o dono pode remover pessoas.');
+    if (userId === me.id) throw new HttpError(400, 'invalid', 'Você não pode se remover do próprio grupo.');
+    await sql.transaction([
+      sql`delete from voice_presence where user_id = ${userId} and channel_id in (select id from channels where group_id = ${groupId})`,
+      sql`delete from group_members where group_id = ${groupId} and user_id = ${userId}`,
     ]);
     return { status: 200, body: { ok: true } };
   },
