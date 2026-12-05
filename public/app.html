@@ -45,9 +45,12 @@
           <div class="voice-bar-info">
             <span class="voice-signal"><span class="icon" style="--src:url(assets/icons/high-volume.png)"></span></span>
             <div>
-              <strong><span class="live-dot"></span>Na voz</strong>
+              <strong>Voz conectada</strong>
               <small id="voice-bar-room"></small>
             </div>
+            <button class="icon-btn hangup-btn" id="voice-bar-leave" aria-label="Desconectar" data-tip="Desconectar">
+              <span class="icon" style="--src:url(assets/icons/phone-disconnected.png)"></span>
+            </button>
           </div>
           <div class="voice-bar-actions">
             <button class="voice-action" id="voice-bar-cam" aria-label="Câmera" aria-pressed="false" data-tip="Câmera">
@@ -56,8 +59,8 @@
             <button class="voice-action" id="voice-bar-screen" aria-label="Compartilhar tela" aria-pressed="false" data-tip="Compartilhar tela">
               <span class="icon" style="--src:url(assets/icons/screensharing.png)"></span>
             </button>
-            <button class="voice-action danger" id="voice-bar-leave" aria-label="Sair da sala de voz" data-tip="Sair da sala">
-              <span class="icon" style="--src:url(assets/icons/phone-disconnected.png)"></span>
+            <button class="voice-action" id="voice-bar-settings" aria-label="Configurações de voz e vídeo" data-tip="Voz e vídeo">
+              <span class="icon" style="--src:url(assets/icons/settings.png)"></span>
             </button>
           </div>
         </div>
@@ -101,16 +104,16 @@
           <button role="tab" class="add-tab" data-tab="add">Adicionar amigo</button>
         </nav>
         <div class="head-actions">
-          <label class="search">
-            <span class="icon" style="--src:url(assets/icons/search.png)"></span>
-            <input id="search" type="search" placeholder="Buscar" aria-label="Buscar mensagens">
-          </label>
           <button class="icon-btn" id="pins-btn" data-tip="Fixadas" aria-label="Mensagens fixadas">
             <span class="icon" style="--src:url(assets/icons/pin.png)"></span>
           </button>
           <button class="icon-btn" id="members-btn" data-tip="Membros" aria-label="Mostrar membros" aria-pressed="true">
             <span class="icon" style="--src:url(assets/icons/groups.png)"></span>
           </button>
+          <label class="search">
+            <input id="search" type="search" placeholder="Buscar" aria-label="Buscar mensagens">
+            <span class="icon" style="--src:url(assets/icons/search.png)"></span>
+          </label>
         </div>
       </header>
 
@@ -127,7 +130,6 @@
       <!-- Chat de texto -->
       <section class="chat" id="chat-view" hidden>
         <div class="messages" id="messages" aria-live="polite"></div>
-        <div class="typing" id="typing"></div>
         <div class="composer-wrap">
           <div class="reply-bar" id="reply-bar" hidden>
             <span>Respondendo a <strong id="reply-name"></strong></span>
@@ -136,8 +138,8 @@
             </button>
           </div>
           <form class="composer" id="composer">
-            <button type="button" class="icon-btn" id="attach-btn" data-tip="Anexar" aria-label="Anexar arquivo">
-              <span class="icon" style="--src:url(assets/icons/attach.png)"></span>
+            <button type="button" class="icon-btn" id="attach-btn" data-tip="Anexar arquivos" aria-label="Anexar arquivos">
+              <span class="icon" style="--src:url(assets/icons/plus.png)"></span>
             </button>
             <input type="file" id="file-input" hidden multiple accept="image/*">
             <textarea id="input" rows="1" placeholder="Mensagem" aria-label="Escrever mensagem"></textarea>
@@ -151,6 +153,7 @@
               <span class="icon" style="--src:url(assets/icons/paper-plane.png)"></span>
             </button>
           </form>
+          <div class="typing" id="typing"></div>
         </div>
       </section>
 
@@ -158,10 +161,7 @@
       <section class="stage" id="voice-view" hidden>
         <div class="stage-grid" id="stage-grid"></div>
         <div class="stage-empty" id="stage-empty" hidden>
-          <span class="ember-mark small">
-            <i style="--i:0"></i><i style="--i:1"></i><i style="--i:2"></i>
-            <span class="mark-tile"><span class="icon" style="--src:url(assets/icons/high-volume.png)"></span></span>
-          </span>
+          <span class="icon stage-empty-icon" style="--src:url(assets/icons/high-volume.png)"></span>
           <h3 id="stage-empty-title"></h3>
           <p class="muted">Ninguém está na sala agora. Entre e chame a galera.</p>
         </div>

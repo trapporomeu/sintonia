@@ -327,6 +327,7 @@
         return `<button class="ch ${cur && c.id === cur.id ? 'active' : ''} ${n ? 'unread' : ''} ${voice.cid === c.id ? 'connected' : ''}" data-channel="${c.id}">
           ${icon(c.type === 'text' ? 'hashtag' : 'high-volume')}<span>${esc(c.name)}</span>
           ${n ? `<span class="badge" aria-label="${n} não lidas">${n}</span>` : count}
+          ${c.type === 'text' ? `<span class="ch-actions"><span class="ch-act" role="button" tabindex="-1" data-invite aria-label="Convidar" data-tip="Convidar">${icon('invite')}</span></span>` : ''}
         </button>`;
       };
       const people = (c) => (c.occupants.length ? `<div class="voice-people">${c.occupants.map((id) =>
@@ -343,7 +344,9 @@
 
     $('me-avatar').outerHTML = avatar(ME, 'sm', true).replace('<span class="avatar', '<span id="me-avatar" class="avatar');
     $('me-name').textContent = me.name;
-    $('me-handle').textContent = me.guest ? 'visitante' : '@' + me.handle;
+    // Na chamada, a linha de baixo vira "Na voz" (como no Ecoa)
+    $('me-handle').textContent = voice.cid ? 'Na voz' : me.guest ? 'visitante' : '@' + me.handle;
+    $('me-handle').classList.toggle('in-voice', !!voice.cid);
     setToggle($('mic-btn'), voice.muted || voice.deaf, 'Ativar microfone', 'Silenciar microfone');
     setToggle($('deaf-btn'), voice.deaf, 'Ligar áudio', 'Desligar áudio');
 
@@ -351,7 +354,7 @@
     const where = voice.cid && findChannel(voice.cid);
     if (where && where.c) {
       vb.hidden = false;
-      $('voice-bar-room').textContent = `${where.c.name}, ${where.g.name}`;
+      $('voice-bar-room').textContent = `${where.c.name} / ${where.g.name}`;
     } else vb.hidden = true;
   }
 
@@ -384,7 +387,7 @@
     $('search').closest('.search').hidden = !textual;
     $('pins-btn').hidden = !textual;
     $('members-btn').hidden = !c || isVoice;
-    if (c) $('input').placeholder = c.dm ? `Mensagem para ${first(c.name)}` : `Mensagem em #${c.name}`;
+    if (c) $('input').placeholder = c.dm ? `Conversar com ${c.name}` : `Conversar em #${c.name}`;
     document.title = friendsPage ? 'Amigos · Sintonia'
       : c.dm ? `${c.name} · Sintonia`
       : `${c.type === 'text' ? '#' : ''}${c.name} · ${group().name} · Sintonia`;
@@ -529,7 +532,7 @@
       tiles.push(`<div class="tile ${inThis && voice.speaking.has(id) ? 'speaking' : ''}" data-tile="${id}">
           <span class="rings"><i style="--i:0"></i><i style="--i:1"></i><i style="--i:2"></i></span>
           ${avatar(id)}
-          <div class="name">${esc(id === ME ? 'Você' : first(user(id).name))}${isMuted(id) ? icon('block-microphone') : ''}</div>
+          <div class="name">${esc(first(user(id).name))}${isMuted(id) ? icon('block-microphone') : ''}</div>
         </div>`);
     }
     // Só redesenha quando algo mudou: evita a grade piscar a cada atualização
@@ -2302,18 +2305,17 @@
     $('channels').addEventListener('click', (e) => {
       const nc = e.target.closest('[data-new-channel]');
       if (nc) return newChannelModal(nc.dataset.newChannel);
+      if (e.target.closest('[data-invite]')) return inviteModal();
       if (e.target.closest('[data-new-dm]')) return friendPicker();
       if (e.target.closest('[data-friends]')) return selectHome(null);
       const dm = e.target.closest('[data-dm]');
       if (dm) return selectHome(dm.dataset.dm);
       const ch = e.target.closest('[data-channel]');
-      if (ch) selectChannel(ch.dataset.channel);
-    });
-    $('channels').addEventListener('dblclick', (e) => {
-      const ch = e.target.closest('[data-channel]');
       if (!ch) return;
-      const { c } = findChannel(ch.dataset.channel);
-      if (c?.type === 'voice') joinVoice(c.id);
+      selectChannel(ch.dataset.channel);
+      // Como no Ecoa: um clique na sala de voz já entra nela
+      const found = findChannel(ch.dataset.channel);
+      if (found?.c?.type === 'voice' && voice.cid !== found.c.id) joinVoice(found.c.id);
     });
 
     $('find-btn').addEventListener('click', quickSwitcher);
@@ -2449,6 +2451,7 @@
     $('voice-bar-leave').addEventListener('click', () => leaveVoice());
     $('voice-bar-cam').addEventListener('click', toggleCam);
     $('voice-bar-screen').addEventListener('click', toggleScreen);
+    $('voice-bar-settings').addEventListener('click', () => openSettings('user', 'voice'));
     $('voice-bar').addEventListener('click', (e) => {
       if (e.target.closest('button') || !voice.cid) return;
       const { g } = findChannel(voice.cid);
