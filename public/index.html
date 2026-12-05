@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<!--
+  Ícones: estilo Puffy Filled da Icons8 (https://icons8.com).
+  O uso gratuito pede atribuição à Icons8; ela fica registrada aqui no código.
+-->
+<html lang="pt-BR" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sintonia</title>
+  <meta name="description" content="Grupos com canais de texto e salas de voz, só com quem você chamar.">
+  <link rel="icon" href="assets/icons/campfire.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700&family=Instrument+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <script>
+    // Aplica o tema salvo antes de pintar a página, para não piscar.
+    (function () {
+      var t = localStorage.getItem('roda-theme');
+      if (!t) t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      document.documentElement.setAttribute('data-theme', t);
+    })();
+  </script>
+</head>
+<body>
+  <div class="auth-screen">
+    <section class="auth-brand" aria-hidden="true">
+      <div class="auth-glow">
+        <span class="ember-mark">
+          <i style="--i:0"></i><i style="--i:1"></i><i style="--i:2"></i><i style="--i:3"></i>
+          <span class="mark-tile"><span class="icon" style="--src:url(assets/icons/campfire.png)"></span></span>
+        </span>
+      </div>
+      <div class="auth-pitch">
+        <h2>Sua turma, em sintonia.</h2>
+        <p>Grupos com canais de texto e salas de voz, só com quem você chamar.</p>
+      </div>
+    </section>
+
+    <form class="auth-card" id="auth-form" novalidate>
+      <div class="auth-head">
+        <span class="auth-logo"><span class="icon" style="--src:url(assets/icons/campfire.png)"></span></span>
+        <span class="auth-wordmark">Sintonia</span>
+        <button type="button" class="theme-toggle" id="theme-toggle" aria-label="Alternar tema claro ou escuro">
+          <span class="icon" id="theme-icon" style="--src:url(assets/icons/crescent-moon.png)"></span>
+        </button>
+      </div>
+
+      <p class="invite-note" id="invite-note" hidden></p>
+
+      <h1 id="auth-title">Bom te ver por aqui</h1>
+      <p class="muted" id="auth-sub">Entre e continue a conversa.</p>
+
+      <label class="field" id="field-user">
+        <span>Usuário</span>
+        <span class="input-wrap">
+          <span class="icon lead" style="--src:url(assets/icons/user.png)"></span>
+          <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required maxlength="32" placeholder="ex.: joao.lima">
+        </span>
+      </label>
+
+      <label class="field" id="field-name" hidden>
+        <span id="name-label">Como quer ser chamado</span>
+        <span class="input-wrap">
+          <span class="icon lead" style="--src:url(assets/icons/user.png)"></span>
+          <input id="display" name="display" autocomplete="nickname" maxlength="32" placeholder="ex.: João">
+        </span>
+      </label>
+
+      <label class="field" id="field-pass">
+        <span>Senha</span>
+        <span class="input-wrap">
+          <span class="icon lead" style="--src:url(assets/icons/lock.png)"></span>
+          <input id="password" name="password" type="password" autocomplete="current-password" required minlength="6">
+          <button type="button" class="peek" id="peek" aria-label="Mostrar senha">
+            <span class="icon" id="peek-icon" style="--src:url(assets/icons/visible.png)"></span>
+          </button>
+        </span>
+      </label>
+
+      <p class="form-error" id="form-error" role="alert" hidden></p>
+
+      <button class="btn primary block" id="submit">Entrar</button>
+      <div class="auth-or" id="auth-or">ou</div>
+      <button type="button" class="btn ghost block" id="guest">
+        <span class="icon" style="--src:url(assets/icons/ghost.png)"></span>
+        Entrar como visitante
+      </button>
+
+      <p class="auth-switch"><span id="switch-text">Primeira vez aqui?</span> <button type="button" class="link" id="switch">Criar conta</button></p>
+
+      <p class="demo-note" id="demo-note" hidden></p>
+    </form>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

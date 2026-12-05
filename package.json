@@ -1,0 +1,17 @@
+{
+  "name": "sintonia",
+  "private": true,
+  "type": "module",
+  "description": "Sintonia: grupos, canais de texto e salas de voz. Front-end estático em public/, API em api/ (funções da Vercel) e Postgres do Neon.",
+  "scripts": {
+    "dev": "node --env-file-if-exists=.env dev-server.mjs",
+    "db:migrate": "node --env-file-if-exists=.env scripts/migrate.mjs",
+    "db:check": "node --env-file-if-exists=.env scripts/check-db.mjs"
+  },
+  "dependencies": {
+    "@neondatabase/serverless": "^1.2.2"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

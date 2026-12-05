@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="pt-BR" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Sintonia</title>
+  <link rel="icon" href="assets/icons/campfire.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700&family=Instrument+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="app.css">
+  <script>
+    (function () {
+      var t = localStorage.getItem('roda-theme');
+      if (!t) t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      document.documentElement.setAttribute('data-theme', t);
+    })();
+  </script>
+</head>
+<body class="app-body">
+  <div class="app loading" id="app">
+    <!-- Coluna da esquerda: trilho + canais em cima, voz + perfil embaixo -->
+    <div class="nav-column" id="nav-column">
+      <div class="nav-top">
+        <nav class="rail" id="rail" aria-label="Grupos"></nav>
+
+        <aside class="sidebar" id="sidebar">
+          <header class="side-head">
+            <button class="search-trigger" id="find-btn" hidden>Encontrar ou começar uma conversa</button>
+            <button class="guild-header" id="invite-btn" aria-label="Convite e opções do grupo">
+              <span class="guild-name" id="group-name"></span>
+              <span class="icon" style="--src:url(assets/icons/chevron-down.png)"></span>
+            </button>
+          </header>
+          <div class="channels" id="channels"></div>
+        </aside>
+      </div>
+
+      <footer class="nav-footer">
+        <div class="voice-bar" id="voice-bar" hidden>
+          <div class="voice-bar-info">
+            <span class="voice-signal"><span class="icon" style="--src:url(assets/icons/high-volume.png)"></span></span>
+            <div>
+              <strong><span class="live-dot"></span>Na voz</strong>
+              <small id="voice-bar-room"></small>
+            </div>
+          </div>
+          <div class="voice-bar-actions">
+            <button class="voice-action" id="voice-bar-cam" aria-label="Câmera" aria-pressed="false" data-tip="Câmera">
+              <span class="icon" style="--src:url(assets/icons/webcam.png)"></span>
+            </button>
+            <button class="voice-action" id="voice-bar-screen" aria-label="Compartilhar tela" aria-pressed="false" data-tip="Compartilhar tela">
+              <span class="icon" style="--src:url(assets/icons/screensharing.png)"></span>
+            </button>
+            <button class="voice-action danger" id="voice-bar-leave" aria-label="Sair da sala de voz" data-tip="Sair da sala">
+              <span class="icon" style="--src:url(assets/icons/phone-disconnected.png)"></span>
+            </button>
+          </div>
+        </div>
+
+        <div class="me-panel">
+          <button class="me" id="me-btn" aria-label="Abrir ajustes do perfil">
+            <span class="avatar sm" id="me-avatar"></span>
+            <span class="me-text">
+              <strong id="me-name"></strong>
+              <small id="me-handle"></small>
+            </span>
+          </button>
+          <button class="icon-btn" id="mic-btn" data-tip="Microfone" aria-label="Silenciar microfone" aria-pressed="false">
+            <span class="icon" style="--src:url(assets/icons/microphone.png)"></span>
+          </button>
+          <button class="icon-btn" id="deaf-btn" data-tip="Áudio" aria-label="Desligar áudio" aria-pressed="false">
+            <span class="icon" style="--src:url(assets/icons/headphones.png)"></span>
+          </button>
+          <button class="icon-btn" id="settings-btn" data-tip="Ajustes" aria-label="Ajustes">
+            <span class="icon" style="--src:url(assets/icons/settings.png)"></span>
+          </button>
+        </div>
+      </footer>
+    </div>
+
+    <!-- Área principal -->
+    <main class="main" id="main">
+      <header class="main-head">
+        <button class="icon-btn only-mobile" id="drawer-btn" aria-label="Abrir canais">
+          <span class="icon" style="--src:url(assets/icons/menu.png)"></span>
+        </button>
+        <span class="icon head-kind" id="head-kind"></span>
+        <h1 id="channel-name"></h1>
+        <span class="header-divider" id="head-divider"></span>
+        <p class="topic" id="channel-topic"></p>
+        <nav class="friend-tabs" id="friend-tabs" role="tablist" aria-label="Amigos" hidden>
+          <button role="tab" data-tab="online">Online</button>
+          <button role="tab" data-tab="all">Todos</button>
+          <button role="tab" data-tab="pending">Pendentes <span class="tab-count" id="pending-count" hidden></span></button>
+          <button role="tab" data-tab="blocked">Bloqueados</button>
+          <button role="tab" class="add-tab" data-tab="add">Adicionar amigo</button>
+        </nav>
+        <div class="head-actions">
+          <label class="search">
+            <span class="icon" style="--src:url(assets/icons/search.png)"></span>
+            <input id="search" type="search" placeholder="Buscar" aria-label="Buscar mensagens">
+          </label>
+          <button class="icon-btn" id="pins-btn" data-tip="Fixadas" aria-label="Mensagens fixadas">
+            <span class="icon" style="--src:url(assets/icons/pin.png)"></span>
+          </button>
+          <button class="icon-btn" id="members-btn" data-tip="Membros" aria-label="Mostrar membros" aria-pressed="true">
+            <span class="icon" style="--src:url(assets/icons/groups.png)"></span>
+          </button>
+          <button class="icon-btn" id="theme-btn" data-tip="Tema" aria-label="Alternar tema">
+            <span class="icon" id="theme-icon"></span>
+          </button>
+        </div>
+      </header>
+
+      <div class="demo-banner" id="demo-banner" role="note" hidden></div>
+
+      <div class="main-body">
+      <div class="main-column">
+
+      <!-- Amigos (página inicial) -->
+      <section class="friends" id="friends-view" hidden>
+        <div class="friends-list" id="friends-list"></div>
+      </section>
+
+      <!-- Chat de texto -->
+      <section class="chat" id="chat-view" hidden>
+        <div class="messages" id="messages" aria-live="polite"></div>
+        <div class="typing" id="typing"></div>
+        <div class="composer-wrap">
+          <div class="reply-bar" id="reply-bar" hidden>
+            <span>Respondendo a <strong id="reply-name"></strong></span>
+            <button class="icon-btn xs" id="reply-cancel" aria-label="Cancelar resposta">
+              <span class="icon" style="--src:url(assets/icons/multiply.png)"></span>
+            </button>
+          </div>
+          <form class="composer" id="composer">
+            <button type="button" class="icon-btn" id="attach-btn" data-tip="Anexar" aria-label="Anexar arquivo">
+              <span class="icon" style="--src:url(assets/icons/attach.png)"></span>
+            </button>
+            <input type="file" id="file-input" hidden multiple accept="image/*">
+            <textarea id="input" rows="1" placeholder="Mensagem" aria-label="Escrever mensagem"></textarea>
+            <div class="emoji-anchor">
+              <button type="button" class="icon-btn" id="emoji-btn" data-tip="Emoji" aria-label="Inserir emoji" aria-expanded="false">
+                <span class="icon" style="--src:url(assets/icons/happy.png)"></span>
+              </button>
+              <div class="emoji-pop" id="emoji-pop" hidden></div>
+            </div>
+            <button class="send-btn" id="send-btn" aria-label="Enviar">
+              <span class="icon" style="--src:url(assets/icons/paper-plane.png)"></span>
+            </button>
+          </form>
+        </div>
+      </section>
+
+      <!-- Sala de voz -->
+      <section class="stage" id="voice-view" hidden>
+        <div class="stage-grid" id="stage-grid"></div>
+        <div class="stage-empty" id="stage-empty" hidden>
+          <span class="ember-mark small">
+            <i style="--i:0"></i><i style="--i:1"></i><i style="--i:2"></i>
+            <span class="mark-tile"><span class="icon" style="--src:url(assets/icons/high-volume.png)"></span></span>
+          </span>
+          <h3 id="stage-empty-title"></h3>
+          <p class="muted" id="stage-empty-text"></p>
+          <button class="btn primary" id="join-btn">Entrar na sala</button>
+        </div>
+        <div class="stage-controls" id="stage-controls" hidden><div class="call-controls">
+          <button class="ctrl" id="ctrl-mic" aria-label="Microfone" aria-pressed="false" data-tip="Microfone">
+            <span class="icon" style="--src:url(assets/icons/microphone.png)"></span>
+          </button>
+          <button class="ctrl" id="ctrl-cam" aria-label="Câmera" aria-pressed="false" data-tip="Câmera">
+            <span class="icon" style="--src:url(assets/icons/webcam.png)"></span>
+          </button>
+          <button class="ctrl" id="ctrl-screen" aria-label="Compartilhar tela" aria-pressed="false" data-tip="Compartilhar tela">
+            <span class="icon" style="--src:url(assets/icons/screensharing.png)"></span>
+          </button>
+          <button class="ctrl leave" id="ctrl-leave" aria-label="Sair da sala" data-tip="Sair">
+            <span class="icon" style="--src:url(assets/icons/phone-disconnected.png)"></span>
+          </button>
+        </div></div>
+      </section>
+      </div>
+
+      <!-- Membros: dentro do painel, à direita -->
+      <aside class="members" id="members" aria-label="Membros do grupo"></aside>
+      </div>
+    </main>
+
+    <div class="scrim" id="scrim"></div>
+  </div>
+
+  <!-- Janela modal genérica -->
+  <div class="modal-back" id="modal-back" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <header>
+        <h2 id="modal-title"></h2>
+        <button class="icon-btn" id="modal-close" aria-label="Fechar">
+          <span class="icon" style="--src:url(assets/icons/multiply.png)"></span>
+        </button>
+      </header>
+      <form id="modal-form"></form>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="chat.js"></script>
+</body>
+</html>

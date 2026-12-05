@@ -1,0 +1,1751 @@
+// Sintonia: app de grupos, canais de texto e salas de voz.
+//
+// Dois modos, escolhidos sozinhos ao abrir:
+//   remoto: GET /api/health diz db "ok". Contas, grupos e mensagens vêm do
+//           Postgres (Neon) pela API em /api. As mensagens se atualizam a cada
+//           3 s e a barra lateral a cada 8 s.
+//   demo:   sem banco. Tudo fica no localStorage, as outras pessoas são
+//           simuladas e uma faixa no topo explica o motivo.
+//
+// Voz: a presença na sala (quem está, quem silenciou) passa pelo banco.
+// Microfone, câmera e tela aparecem só na sua tela; transmitir áudio e vídeo
+// entre pessoas precisaria de WebRTC, que este projeto ainda não tem.
+
+(() => {
+  'use strict';
+
+  const ICON = (name) => `assets/icons/${name}.png`;
+  const icon = (name, cls = '') => `<span class="icon ${cls}" style="--src:url(${ICON(name)})"></span>`;
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const uid = () => Math.random().toString(36).slice(2, 10);
+  const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  const PALETTES = [
+    ['#ffb347', '#ff6b6b'], ['#ff8a5c', '#e0457b'], ['#f7c948', '#f08a24'],
+    ['#5ee0a0', '#1fa67a'], ['#6ec6ff', '#4f7cff'], ['#c08cff', '#7a5cff'],
+    ['#ff9ec7', '#ff5c8a'], ['#9be15d', '#3bb273'],
+  ];
+  const EMOJIS = ['😀','😂','🥲','😍','😎','🤔','😴','😭','🥳','😅','🙃','😬','🤯','🫡','👀','🙌','👏','👍','👎','🙏','💪','🔥','✨','❤️','💛','🧡','💯','🎉','☕','🍕','⚽','🎮'];
+  const QUICK = ['🔥', '❤️', '😂', '👍'];
+  const STORE = 'roda-state-v1';
+  const ACTIVE = 'roda-active';
+
+  let MODE = 'demo';      // 'remote' | 'demo'
+  let ME = 'me';          // id do usuário atual
+  let me = null;          // { name, handle, guest, pal }
+  let state = null;
+  let replyTo = null;
+  let query = '';
+  const imageCache = {};
+  const lastSig = {};
+  const voice = { cid: null, muted: false, deaf: false, cam: null, screen: null, mic: null, analyser: null, speaking: new Set() };
+
+  // ---------- API ----------
+  async function api(path, { method = 'GET', body } = {}) {
+    const res = await fetch(path, {
+      method,
+      headers: body ? { 'Content-Type': 'application/json' } : {},
+      body: body ? JSON.stringify(body) : undefined,
+      credentials: 'same-origin',
+      cache: 'no-store',
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      location.replace('index.html?sair=1');
+      throw new Error(data.message || 'Sessão expirada.');
+    }
+    if (!res.ok) {
+      const err = new Error(data.message || 'Algo deu errado. Tente de novo.');
+      err.code = data.error;
+      throw err;
+    }
+    return data;
+  }
+
+  // Executa uma ação remota mostrando o erro em vez de quebrar a tela
+  async function attempt(fn) {
+    try { return await fn(); }
+    catch (err) { toast(err.message || 'Algo deu errado.'); return undefined; }
+  }
+
+  // ---------- Dados de demonstração ----------
+  function seed() {
+    const now = Date.now();
+    const min = 60e3, h = 60 * min, d = 24 * h;
+    const users = {
+      ana: { name: 'Ana Ribeiro', handle: 'ana.ribeiro', pal: 0, status: 'online', note: 'fazendo café' },
+      bruno: { name: 'Bruno Kato', handle: 'bruno.kato', pal: 4, status: 'online', note: 'jogando' },
+      carla: { name: 'Carla Nunes', handle: 'carla.nunes', pal: 5, status: 'online', note: '' },
+      diego: { name: 'Diego Prates', handle: 'diego.p', pal: 3, status: 'online', note: 'no ônibus' },
+      elisa: { name: 'Elisa Moura', handle: 'elisa.m', pal: 6, status: 'offline', note: '' },
+      fabio: { name: 'Fábio Lins', handle: 'fabio.lins', pal: 2, status: 'offline', note: '' },
+      helena: { name: 'Helena Duarte', handle: 'helena.d', pal: 7, status: 'offline', note: '' },
+      igor: { name: 'Igor Sales', handle: 'igor.s', pal: 1, status: 'offline', note: '' },
+      joana: { name: 'Joana Pires', handle: 'joana.p', pal: 5, status: 'online', note: '' },
+    };
+    const msg = (author, text, ago, extra = {}) => ({ id: uid(), author, text, ts: now - ago, reactions: {}, ...extra });
+
+    const geral = [
+      msg('ana', 'Bom dia, gente. Alguém viu o jogo ontem?', d + 3 * h),
+      msg('bruno', 'Vi sim, que final de jogo', d + 3 * h - 2 * min),
+      msg('bruno', 'Ainda tô processando aquele pênalti', d + 3 * h - 3 * min),
+      msg('carla', 'Eu dormi no intervalo, nem me fala', d + 2 * h, { reactions: { '😂': ['ana', 'bruno'] } }),
+      msg('diego', 'Sábado tem churrasco lá em casa. Quem topa?', 3 * h, { reactions: { '🔥': ['ana', 'carla', 'bruno'], '👍': ['elisa'] } }),
+      msg('ana', 'Topo! Levo a farofa', 3 * h - 4 * min),
+      msg('carla', 'Eu levo o violão, mas só sei tocar **duas** músicas', 2 * h + 40 * min),
+      msg('bruno', 'Que horas? Saio do trabalho meio-dia', 2 * h),
+      msg('diego', 'A partir das 13h. Endereço: `Rua das Acácias, 120`', 2 * h - 3 * min, { pinned: true }),
+      msg('ana', '@todos confirmem até quinta pra gente calcular a carne', 50 * min, { pinned: true }),
+      msg('carla', 'Sobremesa vai ser ||pudim da vó||', 20 * min, { reactions: { '❤️': ['ana', 'diego'] } }),
+    ];
+    const avisos = [
+      msg('ana', 'Combinados do grupo:\n1. Respeito sempre\n2. Meme vai no #memes\n3. Áudio de mais de 2 minutos só com aviso antes', 5 * d, { pinned: true }),
+    ];
+    const memes = [
+      msg('bruno', 'Quando o despertador toca no domingo achando que é segunda', 6 * h, { reactions: { '😂': ['carla', 'diego', 'ana'] } }),
+      msg('diego', 'kkkkkkk real demais', 5 * h),
+    ];
+    const estudos = [
+      msg('elisa', 'Prova de cálculo é dia 12. Vamos estudar juntos na sala de voz?', 2 * d),
+      msg('carla', 'Bora, tenho dúvida em integral por partes', 2 * d - 30 * min),
+      msg('elisa', 'Dica: ```∫u dv = uv - ∫v du``` e escolhe o *u* pelo LIATE', 2 * d - 35 * min, { reactions: { '👍': ['carla'] } }),
+    ];
+    const pelada = [
+      msg('fabio', 'Quinta tem pelada às 20h, quadra de sempre', 26 * h),
+      msg('diego', 'Tô dentro', 25 * h),
+      msg('bruno', 'Eu também, mas vou no gol porque tô sem fôlego', 24 * h, { reactions: { '😂': ['fabio', 'diego'] } }),
+    ];
+
+    return {
+      users,
+      groups: [
+        {
+          id: 'g-roda', name: 'Turma da Fogueira', pal: 0, owner: 'ana', invite: 'demo0001',
+          members: ['me', 'ana', 'bruno', 'carla', 'diego', 'elisa', 'fabio'],
+          channels: [
+            { id: 'c-geral', type: 'text', name: 'geral', topic: 'Papo livre da turma' },
+            { id: 'c-avisos', type: 'text', name: 'avisos', topic: 'Só o que importa' },
+            { id: 'c-memes', type: 'text', name: 'memes', topic: 'Sem contexto' },
+            { id: 'v-sala', type: 'voice', name: 'Sala de estar', occupants: ['bruno', 'carla'] },
+            { id: 'v-jogos', type: 'voice', name: 'Jogatina', occupants: [] },
+          ],
+        },
+        {
+          id: 'g-estudos', name: 'Grupo de Estudos', pal: 5, owner: 'elisa', invite: 'demo0002',
+          members: ['me', 'elisa', 'carla', 'ana'],
+          channels: [
+            { id: 'c-estudos', type: 'text', name: 'duvidas', topic: 'Pergunte sem vergonha' },
+            { id: 'v-estudo', type: 'voice', name: 'Biblioteca', occupants: ['elisa'] },
+          ],
+        },
+        {
+          id: 'g-pelada', name: 'Pelada de Quinta', pal: 3, owner: 'fabio', invite: 'demo0003',
+          members: ['me', 'fabio', 'diego', 'bruno'],
+          channels: [
+            { id: 'c-pelada', type: 'text', name: 'combinados', topic: 'Quinta, 20h' },
+            { id: 'v-vestiario', type: 'voice', name: 'Vestiário', occupants: [] },
+          ],
+        },
+      ],
+      messages: {
+        'c-geral': geral, 'c-avisos': avisos, 'c-memes': memes, 'c-estudos': estudos, 'c-pelada': pelada,
+        'dm-ana': [
+          msg('ana', 'Ei, você vai no churrasco sábado?', 45 * min),
+          msg('me', 'Vou sim! Levo o quê?', 43 * min),
+          msg('ana', 'Traz gelo, por favor. Ninguém nunca lembra do gelo', 40 * min),
+        ],
+        'dm-bruno': [msg('bruno', 'Bora jogar hoje à noite? Entro na Jogatina umas 21h', d)],
+      },
+      // Amigos: friend, incoming (pediram pra você), outgoing (você pediu), blocked
+      friends: { ana: 'friend', bruno: 'friend', carla: 'friend', elisa: 'friend', diego: 'incoming', helena: 'outgoing', igor: 'blocked' },
+      dms: [{ id: 'dm-ana', with: 'ana', lastAt: now - 40 * min }, { id: 'dm-bruno', with: 'bruno', lastAt: now - d }],
+      active: { group: '@me', dm: null, channel: { 'g-roda': 'c-geral', 'g-estudos': 'c-estudos', 'g-pelada': 'c-pelada' } },
+      unread: { 'c-memes': 2, 'c-pelada': 1, 'dm-ana': 1 },
+      voiceState: {},
+      showMembers: true,
+    };
+  }
+
+  function save() {
+    if (MODE === 'remote') {
+      localStorage.setItem(ACTIVE, JSON.stringify({ active: state.active, showMembers: state.showMembers }));
+      return;
+    }
+    try { localStorage.setItem(STORE, JSON.stringify(state)); }
+    catch { toast('Sem espaço no navegador para salvar tudo (imagens grandes?).'); }
+  }
+
+  // ---------- Acesso aos dados ----------
+  // "@me" = página inicial: Amigos e conversas diretas
+  const HOME = '@me';
+  const isHome = () => state.active.group === HOME;
+  const group = () => (isHome() ? null : state.groups.find((g) => g.id === state.active.group) || null);
+  const dmById = (id) => state.dms.find((d) => d.id === id);
+  const dmChannel = (d) => ({ id: d.id, type: 'text', dm: true, with: d.with, name: user(d.with).name, topic: '' });
+  const channel = () => {
+    if (isHome()) { const d = dmById(state.active.dm); return d ? dmChannel(d) : null; }
+    const g = group();
+    if (!g) return null;
+    return g.channels.find((c) => c.id === state.active.channel[g.id]) || g.channels.find((c) => c.type === 'text') || g.channels[0] || null;
+  };
+  const findChannel = (cid) => {
+    for (const g of state.groups) { const c = g.channels.find((x) => x.id === cid); if (c) return { g, c }; }
+    const d = dmById(cid);
+    return d ? { c: dmChannel(d), dm: d } : {};
+  };
+  // Grupo inválido (saiu, foi apagado): volta para o primeiro grupo ou para a página inicial
+  function normalizeActive() {
+    state.active ||= { group: HOME, channel: {} };
+    state.active.channel ||= {};
+    if (!isHome() && !group()) state.active.group = state.groups[0]?.id || HOME;
+    if (isHome() && state.active.dm && !dmById(state.active.dm)) state.active.dm = null;
+  }
+  const relation = (id) => state.friends[id] || null;
+  const friendIds = (kind) => Object.keys(state.friends).filter((id) => state.friends[id] === kind);
+  const pendingIn = () => friendIds('incoming').length;
+  // Amigos numa sala de voz agora (no demo, calculado a partir dos grupos)
+  function activeNow() {
+    if (MODE === 'remote') return state.activeNow;
+    const out = [];
+    for (const g of state.groups) for (const c of g.channels) {
+      if (c.type !== 'voice') continue;
+      for (const id of c.occupants) if (relation(id) === 'friend') out.push({ user: id, room: c.name, group: g.name, groupId: g.id, channelId: c.id });
+    }
+    return out;
+  }
+  const user = (id) => (id === ME
+    ? { name: me.name, pal: me.pal ?? 0, status: 'online', note: me.guest ? 'visitante' : '' }
+    : state.users[id] || { name: 'Alguém', pal: 1, status: 'offline' });
+  const first = (name) => name.split(' ')[0];
+  const initials = (name) => name.split(/\s+/).filter(Boolean).slice(0, 2).map((p) => p[0]).join('').toUpperCase();
+  const isMuted = (id) => (id === ME ? voice.muted || voice.deaf : !!(state.voiceState?.[id]?.muted || state.voiceState?.[id]?.deaf));
+
+  function avatar(id, size = '', withStatus = false) {
+    const u = user(id);
+    const [c1, c2] = PALETTES[(u.pal ?? 0) % PALETTES.length];
+    const st = withStatus ? `<span class="status ${u.status === 'online' ? 'online' : ''}"></span>` : '';
+    return `<span class="avatar ${size}" data-user="${id}" style="--c1:${c1};--c2:${c2}">${esc(initials(u.name))}${st}</span>`;
+  }
+
+  // ---------- Formatação de mensagens ----------
+  function format(text, highlight = '') {
+    const slots = [];
+    const keep = (html) => `\u0000${slots.push(html) - 1}\u0000`;
+    let s = esc(text);
+    s = s.replace(/```([\s\S]+?)```/g, (_, code) => keep(`<pre><code>${code.trim()}</code></pre>`));
+    s = s.replace(/`([^`\n]+)`/g, (_, code) => keep(`<code>${code}</code>`));
+    s = s.replace(/(https?:\/\/[^\s<]+)/g, (url) => keep(`<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`));
+    s = s.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+    s = s.replace(/\|\|(.+?)\|\|/g, '<span class="spoiler" title="Spoiler: clique para ver">$1</span>');
+    s = s.replace(/@([\p{L}\d._-]+)/gu, (m, name) => (isMentionName(name) ? `<span class="mention">@${name}</span>` : m));
+    if (highlight) {
+      const re = new RegExp(`(${highlight.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})(?![^<]*>)`, 'gi');
+      s = s.replace(re, '<mark>$1</mark>');
+    }
+    s = s.replace(/\n/g, '<br>');
+    return s.replace(/\u0000(\d+)\u0000/g, (_, i) => slots[i]);
+  }
+  function isMentionName(name) {
+    const n = name.toLowerCase();
+    if (n === 'todos' || n === 'everyone') return true;
+    const g = group();
+    return !!g && g.members.some((id) => first(user(id).name).toLowerCase() === n);
+  }
+  const mentionsMe = (text) => {
+    const t = text.toLowerCase();
+    return t.includes('@todos') || t.includes('@' + first(me.name).toLowerCase());
+  };
+
+  const timeFmt = new Intl.DateTimeFormat('pt-BR', { hour: '2-digit', minute: '2-digit' });
+  const dateFmt = new Intl.DateTimeFormat('pt-BR', { day: 'numeric', month: 'long', year: 'numeric' });
+  function dayLabel(ts) {
+    const d = new Date(ts); const today = new Date();
+    const y = new Date(); y.setDate(today.getDate() - 1);
+    if (d.toDateString() === today.toDateString()) return 'Hoje';
+    if (d.toDateString() === y.toDateString()) return 'Ontem';
+    return dateFmt.format(d);
+  }
+  function stamp(ts) {
+    const label = dayLabel(ts);
+    const t = timeFmt.format(ts);
+    return label === 'Hoje' ? `Hoje às ${t}` : label === 'Ontem' ? `Ontem às ${t}` : `${label}, ${t}`;
+  }
+
+  // ---------- Renderização ----------
+  function renderRail() {
+    const g = group();
+    const homeBadge = pendingIn() + state.dms.reduce((n, d) => n + (state.unread[d.id] || 0), 0);
+    $('rail').innerHTML = `
+      <div class="rail-item home ${isHome() ? 'active' : ''}"><span class="rail-pill"></span>
+        <button class="rail-button" data-tip="Amigos e conversas" aria-label="Amigos e conversas diretas">${icon('campfire')}</button>
+        ${homeBadge ? `<span class="badge rail-badge">${Math.min(homeBadge, 99)}</span>` : ''}</div>
+      <span class="rail-sep"></span>
+      ${state.groups.map((x) => {
+        const [c1, c2] = PALETTES[x.pal % PALETTES.length];
+        const unread = (!g || x.id !== g.id) && x.channels.some((c) => state.unread[c.id]);
+        return `<div class="rail-item ${g && x.id === g.id ? 'active' : ''} ${unread ? 'unread' : ''}"><span class="rail-pill"></span>
+          <button class="rail-button group" data-group="${x.id}" data-tip="${esc(x.name)}" aria-label="${esc(x.name)}" style="--c1:${c1};--c2:${c2}">${esc(initials(x.name))}</button></div>`;
+      }).join('')}
+      <div class="rail-item rail-action"><button class="rail-button" id="add-group" data-tip="Criar ou entrar num grupo" aria-label="Criar ou entrar num grupo">${icon('plus')}</button></div>`;
+  }
+
+  function renderSidebar() {
+    const g = group(); const cur = channel();
+    $('group-name').textContent = g ? g.name : 'Sintonia';
+    $('group-name').hidden = !g;
+    $('invite-btn').hidden = !g;
+    $('find-btn').hidden = !!g;
+    if (!g) {
+      const n = pendingIn();
+      const dmBtn = (d) => {
+        const u = user(d.with); const k = state.unread[d.id] || 0;
+        return `<button class="dm-item ${cur && cur.id === d.id ? 'active' : ''} ${k ? 'unread' : ''}" data-dm="${d.id}">
+          ${avatar(d.with, 'sm', true)}<span class="dm-text"><span class="dm-name">${esc(u.name)}</span>${u.status === 'online' ? '' : '<span class="dm-sub">Offline</span>'}</span>
+          ${k ? `<span class="badge" aria-label="${k} não lidas">${k}</span>` : ''}
+        </button>`;
+      };
+      $('channels').innerHTML = `
+        <button class="dm-item friends-item ${!cur ? 'active' : ''}" data-friends>
+          ${icon('groups')}<span class="dm-name">Amigos</span>${n ? `<span class="badge" aria-label="${n} pedidos">${n}</span>` : ''}
+        </button>
+        <h3 class="section-title"><span>Mensagens diretas</span>
+          <button data-new-dm aria-label="Começar conversa" data-tip="Começar conversa">${icon('plus')}</button></h3>
+        ${state.dms.length ? [...state.dms].sort((a, b) => b.lastAt - a.lastAt).map(dmBtn).join('') : '<p class="side-empty">Suas conversas aparecem aqui.</p>'}`;
+    } else {
+      const text = g.channels.filter((c) => c.type === 'text');
+      const vox = g.channels.filter((c) => c.type === 'voice');
+      const chBtn = (c) => {
+        const n = state.unread[c.id] || 0;
+        const count = c.type === 'voice' && c.occupants.length ? `<span class="count">${c.occupants.length}</span>` : '';
+        return `<button class="ch ${cur && c.id === cur.id ? 'active' : ''} ${n ? 'unread' : ''} ${voice.cid === c.id ? 'connected' : ''}" data-channel="${c.id}">
+          ${icon(c.type === 'text' ? 'hashtag' : 'high-volume')}<span>${esc(c.name)}</span>
+          ${n ? `<span class="badge" aria-label="${n} não lidas">${n}</span>` : count}
+        </button>`;
+      };
+      const people = (c) => (c.occupants.length ? `<div class="voice-people">${c.occupants.map((id) =>
+        `<div class="voice-person">${avatar(id, 'xs')}<span>${esc(first(user(id).name))}</span>${isMuted(id) ? icon('block-microphone') : ''}</div>`).join('')}</div>` : '');
+
+      $('channels').innerHTML = `
+        <div class="category"><div class="category-header">${icon('chevron-down')}<span class="ellipsis">Canais de texto</span>
+          <button class="category-add" data-new-channel="text" aria-label="Criar canal de texto" data-tip="Criar canal">${icon('plus')}</button></div>
+        ${text.map(chBtn).join('')}</div>
+        <div class="category"><div class="category-header">${icon('chevron-down')}<span class="ellipsis">Canais de voz</span>
+          <button class="category-add" data-new-channel="voice" aria-label="Criar sala de voz" data-tip="Criar sala">${icon('plus')}</button></div>
+        ${vox.map((c) => chBtn(c) + people(c)).join('')}</div>`;
+    }
+
+    $('me-avatar').outerHTML = avatar(ME, 'sm', true).replace('<span class="avatar', '<span id="me-avatar" class="avatar');
+    $('me-name').textContent = me.name;
+    $('me-handle').textContent = me.guest ? 'visitante' : '@' + me.handle;
+    setToggle($('mic-btn'), voice.muted || voice.deaf, 'Ativar microfone', 'Silenciar microfone');
+    setToggle($('deaf-btn'), voice.deaf, 'Ligar áudio', 'Desligar áudio');
+
+    const vb = $('voice-bar');
+    const where = voice.cid && findChannel(voice.cid);
+    if (where && where.c) {
+      vb.hidden = false;
+      $('voice-bar-room').textContent = `${where.c.name}, ${where.g.name}`;
+    } else vb.hidden = true;
+  }
+
+  function setToggle(btn, off, labelOff, labelOn) {
+    btn.setAttribute('aria-pressed', String(off));
+    btn.setAttribute('aria-label', off ? labelOff : labelOn);
+    btn.classList.toggle('toggle-off', off);
+    btn.classList.toggle('slashed', off);
+  }
+
+  function renderHeader() {
+    const c = channel();
+    const friendsPage = !c;
+    $('head-kind').hidden = false;
+    $('head-kind').style.setProperty('--src', `url(${ICON(friendsPage ? 'groups' : c.dm ? 'speech-bubble' : c.type === 'text' ? 'hashtag' : 'high-volume')})`);
+    $('channel-name').textContent = friendsPage ? 'Amigos' : c.name;
+    $('channel-topic').textContent = friendsPage ? '' : c.dm ? (user(c.with).handle ? '@' + user(c.with).handle : '') : c.type === 'text' ? c.topic || '' : 'Sala de voz';
+    $('channel-topic').hidden = !$('channel-topic').textContent;
+    $('head-divider').hidden = $('channel-topic').hidden && !friendsPage;
+    $('friend-tabs').hidden = !friendsPage;
+    $('members-btn').setAttribute('aria-pressed', String(state.showMembers));
+    $('members-btn').classList.toggle('on', state.showMembers);
+    $('members-btn').setAttribute('aria-label', c?.dm ? 'Mostrar perfil' : 'Mostrar membros');
+    $('app').classList.toggle('friends-page', friendsPage);
+    $('app').classList.toggle('no-members', friendsPage ? false : !state.showMembers || !c);
+    const textual = c && c.type === 'text';
+    $('search').closest('.search').style.visibility = textual ? '' : 'hidden';
+    $('pins-btn').style.visibility = textual ? '' : 'hidden';
+    $('members-btn').style.visibility = c ? '' : 'hidden';
+    if (c) $('input').placeholder = c.dm ? `Mensagem para ${first(c.name)}` : `Mensagem em #${c.name}`;
+    document.title = friendsPage ? 'Amigos · Sintonia'
+      : c.dm ? `${c.name} · Sintonia`
+      : `${c.type === 'text' ? '#' : ''}${c.name} · ${group().name} · Sintonia`;
+  }
+
+  function renderMessages({ keepScroll = false, freshId = null } = {}) {
+    const c = channel();
+    if (!c || c.type !== 'text') return;
+    const box = $('messages');
+    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+    const list = state.messages[c.id];
+
+    if (!list) {
+      box.innerHTML = `<div class="msg-skeleton" aria-label="Carregando mensagens">${'<div class="sk"><i></i><b></b></div>'.repeat(5)}</div>`;
+      return;
+    }
+
+    const q = query.trim().toLowerCase();
+    const shown = q ? list.filter((m) => m.text.toLowerCase().includes(q) || user(m.author).name.toLowerCase().includes(q)) : list;
+    const ownerId = group()?.owner;
+
+    let html = q ? '' : c.dm ? `
+      <div class="welcome">
+        ${avatar(c.with, 'xl')}
+        <h1>${esc(c.name)}</h1>
+        ${user(c.with).handle ? `<p class="intro-username">@${esc(user(c.with).handle)}</p>` : ''}
+        <p class="muted">Este é o começo da sua conversa com ${esc(first(c.name))}.</p>
+      </div>` : `
+      <div class="welcome">
+        <div class="big-hash">${icon('hashtag')}</div>
+        <h1>Boas-vindas a #${esc(c.name)}</h1>
+        <p class="muted">Este é o começo do canal #${esc(c.name)}.${c.topic ? ` ${esc(c.topic)}` : ''}</p>
+      </div>`;
+    if (q && !shown.length) html = `<div class="empty-search">Nada encontrado para “${esc(query)}”.</div>`;
+
+    let prev = null; let lastDay = '';
+    for (const m of shown) {
+      const day = dayLabel(m.ts);
+      if (day !== lastDay) { html += `<div class="day"><span>${day}</span></div>`; lastDay = day; prev = null; }
+      const reply = m.replyTo && list.find((x) => x.id === m.replyTo);
+      const grouped = !q && prev && prev.author === m.author && m.ts - prev.ts < 7 * 60e3 && !m.replyTo;
+      const u = user(m.author);
+      const mine = m.author === ME;
+      const canDelete = mine || ownerId === ME;
+      const reacts = Object.entries(m.reactions || {}).filter(([, who]) => who.length);
+      const img = m.image || imageCache[m.id];
+      const imgHtml = img
+        ? `<img class="att" src="${img}" alt="Imagem enviada por ${esc(first(u.name))}">`
+        : m.hasImage ? `<span class="att att-loading" data-img="${m.id}" aria-label="Carregando imagem"></span>` : '';
+      html += `
+        <article class="msg ${grouped ? '' : 'first'} ${reply ? 'has-reply' : ''} ${!mine && mentionsMe(m.text) ? 'mentioned' : ''} ${m.id === freshId ? 'fresh' : ''}" data-id="${m.id}">
+          ${reply ? `<div class="reply-ref"><span class="reply-spine"></span>${avatar(reply.author, 'xs')}<strong>${esc(first(user(reply.author).name))}</strong><span>${esc(reply.text.slice(0, 90) || 'imagem')}</span></div>` : ''}
+          <div class="msg-row">
+            <div class="msg-gutter">${grouped ? `<span class="gutter-time">${timeFmt.format(m.ts)}</span>` : avatar(m.author)}</div>
+            <div class="msg-content">
+              ${grouped ? '' : `<div class="msg-head"><strong data-user="${m.author}">${esc(u.name)}</strong>${m.author === ownerId ? icon('crown', 'tag-owner') : ''}<time datetime="${new Date(m.ts).toISOString()}">${stamp(m.ts)}</time>${m.pinned ? icon('pin', 'tag-owner') : ''}</div>`}
+              <div class="msg-body">${format(m.text, q)}${imgHtml}</div>
+              ${reacts.length ? `<div class="reactions">${reacts.map(([e, who]) => `<button class="reaction ${who.includes(ME) ? 'mine' : ''}" data-react="${e}" title="${esc(who.map((w) => first(user(w).name)).join(', '))}">${e}<b>${who.length}</b></button>`).join('')}</div>` : ''}
+            </div>
+          </div>
+          <div class="msg-tools">
+            ${QUICK.map((e) => `<button data-react="${e}" aria-label="Reagir com ${e}">${e}</button>`).join('')}
+            <button data-act="reply" aria-label="Responder" data-tip="Responder">${icon('reply-arrow')}</button>
+            <button data-act="pin" aria-label="${m.pinned ? 'Desafixar' : 'Fixar'}" data-tip="${m.pinned ? 'Desafixar' : 'Fixar'}">${icon('pin')}</button>
+            ${canDelete ? `<button class="del" data-act="delete" aria-label="Apagar" data-tip="Apagar">${icon('trash')}</button>` : ''}
+          </div>
+        </article>`;
+      prev = m;
+    }
+    const oldTop = box.scrollTop;
+    box.innerHTML = html;
+    if (keepScroll && !atBottom) box.scrollTop = oldTop;
+    else box.scrollTop = box.scrollHeight;
+    hydrateImages();
+  }
+
+  async function hydrateImages() {
+    if (MODE !== 'remote') return;
+    for (const el of document.querySelectorAll('[data-img]')) {
+      const id = el.dataset.img;
+      if (imageCache[id] === undefined) {
+        imageCache[id] = null;
+        try {
+          const { image } = await api(`/api/messages?image=${id}`);
+          imageCache[id] = image;
+        } catch { delete imageCache[id]; continue; }
+      }
+      if (imageCache[id]) {
+        const img = document.createElement('img');
+        img.className = 'att';
+        img.src = imageCache[id];
+        img.alt = 'Imagem enviada';
+        document.querySelectorAll(`[data-img="${id}"]`).forEach((n) => n.replaceWith(img.cloneNode()));
+      }
+    }
+  }
+
+  function renderMembers() {
+    const g = group();
+    if (!g) { $('members').innerHTML = isHome() && channel() ? profilePanel(channel().with) : activePanel(); return; }
+    const ids = [...g.members].sort((a, b) => user(a).name.localeCompare(user(b).name));
+    const on = ids.filter((id) => user(id).status === 'online');
+    const off = ids.filter((id) => user(id).status !== 'online');
+    const row = (id) => {
+      const u = user(id);
+      const inVoice = g.channels.find((c) => c.type === 'voice' && c.occupants.includes(id));
+      const note = inVoice ? `na voz: ${inVoice.name}` : u.note || (u.guest ? 'visitante' : '');
+      return `<div class="mem ${u.status !== 'online' ? 'offline' : ''}" data-user="${id}">
+        ${avatar(id, 'sm', true)}
+        <div class="mem-text"><strong>${esc(id === ME ? `${u.name} (você)` : u.name)}${id === g.owner ? icon('crown') : ''}</strong>${note ? `<small>${esc(note)}</small>` : ''}</div>
+      </div>`;
+    };
+    $('members').innerHTML = `
+      <h3 class="section-title"><span>Online</span><span class="count">${on.length}</span></h3>${on.map(row).join('')}
+      ${off.length ? `<h3 class="section-title"><span>Offline</span><span class="count">${off.length}</span></h3>${off.map(row).join('')}` : ''}`;
+  }
+
+  function renderVoice() {
+    const c = channel();
+    if (!c || c.type !== 'voice') return;
+    const inThis = voice.cid === c.id;
+    $('stage-controls').hidden = !inThis;
+    $('stage-empty').hidden = inThis;
+    $('stage-grid').hidden = !inThis;
+    if (!inThis) {
+      $('stage-grid').dataset.sig = '';
+      $('stage-empty-title').textContent = c.name;
+      const people = c.occupants.map((id) => first(user(id).name));
+      $('stage-empty-text').textContent = people.length
+        ? `${people.length === 1 ? people[0] + ' está' : people.slice(0, -1).join(', ') + ' e ' + people.at(-1) + ' estão'} aqui.`
+        : 'Ninguém por aqui ainda. Entre e chame a turma.';
+      $('join-btn').textContent = voice.cid ? 'Trocar para esta sala' : 'Entrar na sala';
+      return;
+    }
+    const grid = $('stage-grid');
+    const tiles = [];
+    if (voice.screen) tiles.push(`<div class="tile wide" data-tile="screen"><div class="name">Sua tela</div></div>`);
+    for (const id of c.occupants) {
+      tiles.push(`<div class="tile ${voice.speaking.has(id) ? 'speaking' : ''}" data-tile="${id}">
+          <span class="rings"><i style="--i:0"></i><i style="--i:1"></i><i style="--i:2"></i></span>
+          ${avatar(id)}
+          <div class="name">${esc(id === ME ? 'Você' : first(user(id).name))}${isMuted(id) ? icon('block-microphone') : ''}</div>
+        </div>`);
+    }
+    // Só redesenha quando algo mudou: evita a grade piscar a cada atualização
+    const sig = tiles.join('').replace(/ speaking/g, '') + (voice.cam ? 'c' : '') + (voice.screen ? 's' : '');
+    grid.dataset.count = String(tiles.length);
+    if (grid.dataset.sig !== sig) {
+      grid.dataset.sig = sig;
+      const existing = {};
+      grid.querySelectorAll('video').forEach((v) => { existing[v.dataset.for] = v; });
+      grid.innerHTML = tiles.join('');
+      attachVideo(ME, voice.cam, true, existing);
+      attachVideo('screen', voice.screen, false, existing);
+      paintSpeaking();
+    }
+    const off = voice.muted || voice.deaf;
+    const mic = $('ctrl-mic');
+    mic.classList.toggle('muted', off);
+    mic.classList.toggle('slashed', off);
+    mic.setAttribute('aria-pressed', String(off));
+    mic.setAttribute('aria-label', off ? 'Ativar microfone' : 'Silenciar microfone');
+    syncMediaButtons();
+  }
+
+  function syncMediaButtons() {
+    for (const id of ['ctrl-cam', 'voice-bar-cam']) $(id).setAttribute('aria-pressed', String(!!voice.cam));
+    for (const id of ['ctrl-screen', 'voice-bar-screen']) $(id).setAttribute('aria-pressed', String(!!voice.screen));
+  }
+
+  function attachVideo(key, stream, mirror, existing) {
+    const tile = $('stage-grid').querySelector(`[data-tile="${key}"]`);
+    if (!tile || !stream) return;
+    let v = existing[key];
+    if (!v) {
+      v = document.createElement('video');
+      v.autoplay = true; v.muted = true; v.playsInline = true; v.dataset.for = key;
+      if (mirror) v.classList.add('mirror');
+      v.srcObject = stream;
+    }
+    tile.prepend(v);
+  }
+
+  function renderMain() {
+    const c = channel();
+    renderHeader();
+    $('friends-view').hidden = !!c;
+    $('chat-view').hidden = !c || c.type !== 'text';
+    $('voice-view').hidden = !c || c.type !== 'voice';
+    if (!c) { renderFriends(); return; }
+    if (c.type === 'text') {
+      renderMessages();
+      renderTyping();
+      if (MODE === 'remote' && !state.messages[c.id]) loadMessages(c.id);
+    } else renderVoice();
+  }
+
+  function renderAll() {
+    renderRail(); renderSidebar(); renderMain(); renderMembers(); syncThemeIcon();
+  }
+
+  // ---------- Remoto: carregar e atualizar ----------
+  async function refreshBootstrap() {
+    const data = await api('/api/bootstrap');
+    me = data.me;
+    ME = data.me.id;
+    state.users = data.users;
+    state.voiceState = data.voiceState;
+    state.groups = data.groups;
+    state.friends = data.friends || {};
+    state.dms = data.dms || [];
+    state.activeNow = data.activeNow || [];
+    normalizeActive();
+    const active = channel();
+    state.unread = data.unread;
+    if (active) delete state.unread[active.id];
+    // Eu sempre apareço na sala em que estou, mesmo antes do próximo sinal
+    if (voice.cid) {
+      const { c } = findChannel(voice.cid);
+      if (c && !c.occupants.includes(ME)) c.occupants.push(ME);
+      if (!c) leaveVoice(true);
+    }
+  }
+
+  async function loadMessages(cid) {
+    try {
+      const { messages } = await api(`/api/messages?channel=${cid}`);
+      const sig = JSON.stringify(messages.map((m) => [m.id, m.pinned, m.reactions]));
+      delete state.unread[cid];
+      if (sig === lastSig[cid] && state.messages[cid]) return;
+      lastSig[cid] = sig;
+      state.messages[cid] = messages;
+      // Alguém que acabou de entrar no grupo: busca o nome antes de desenhar
+      if (messages.some((m) => m.author && m.author !== ME && !state.users[m.author])) {
+        await refreshBootstrap().catch(() => {});
+        renderSidebar(); renderMembers();
+      }
+      const c = channel();
+      if (c && c.id === cid) renderMessages({ keepScroll: true });
+    } catch (err) {
+      if (!state.messages[cid]) {
+        state.messages[cid] = [];
+        renderMessages();
+      }
+      toast(err.message);
+    }
+  }
+
+  function startRemoteLoops() {
+    setInterval(() => {
+      const c = channel();
+      if (!document.hidden && c && c.type === 'text') loadMessages(c.id);
+    }, 3000);
+    setInterval(async () => {
+      if (document.hidden) return;
+      try {
+        await refreshBootstrap(); renderRail(); renderSidebar(); renderMembers(); renderHeader(); renderVoice();
+        if (isHome() && !channel()) renderFriends();
+      } catch {}
+    }, 8000);
+    setInterval(() => { if (voice.cid) sendPresence(); }, 10000);
+  }
+
+
+  // ---------- Amigos e conversas diretas ----------
+  let friendTab = 'online'; // online | all | pending | blocked | add
+
+  function renderFriends() {
+    document.querySelectorAll('#friend-tabs [data-tab]').forEach((b) => {
+      const on = b.dataset.tab === friendTab;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', String(on));
+    });
+    const n = pendingIn();
+    $('pending-count').textContent = n || '';
+    $('pending-count').hidden = !n;
+    const box = $('friends-list');
+
+    if (friendTab === 'add') {
+      box.innerHTML = `
+        <form class="add-friend" id="add-friend-form" novalidate>
+          <h2>Adicionar amigo</h2>
+          <p class="muted">Você pode adicionar amigos pelo nome de usuário deles.${MODE === 'demo' ? ' No modo demonstração, experimente <code>joana.p</code>.' : ''}</p>
+          <div class="add-friend-row">
+            <input name="handle" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="33" placeholder="Digite o nome de usuário" aria-label="Nome de usuário">
+            <button class="btn primary">Enviar pedido de amizade</button>
+          </div>
+          <p class="form-error" role="alert" hidden></p>
+          <p class="form-ok" role="status" hidden></p>
+        </form>`;
+      setTimeout(() => box.querySelector('input')?.focus(), 30);
+      return;
+    }
+
+    const ids = Object.keys(state.friends);
+    const byName = (a, b) => user(a).name.localeCompare(user(b).name);
+    let list; let label; let empty;
+    if (friendTab === 'online') {
+      list = ids.filter((id) => relation(id) === 'friend' && user(id).status === 'online');
+      label = 'Online'; empty = 'Nenhum amigo online agora. Que tal chamar alguém?';
+    } else if (friendTab === 'all') {
+      list = ids.filter((id) => relation(id) === 'friend');
+      label = 'Todos os amigos'; empty = 'Você ainda não adicionou ninguém.';
+    } else if (friendTab === 'pending') {
+      list = ids.filter((id) => relation(id) === 'incoming' || relation(id) === 'outgoing');
+      label = 'Pendentes'; empty = 'Nenhum pedido esperando resposta.';
+    } else {
+      list = ids.filter((id) => relation(id) === 'blocked');
+      label = 'Bloqueados'; empty = 'Você não bloqueou ninguém.';
+    }
+    list.sort(byName);
+    if (friendTab === 'pending') list.sort((a, b) => (relation(a) === 'incoming' ? -1 : 0) - (relation(b) === 'incoming' ? -1 : 0));
+
+    const q = '';
+
+    const action = (act, ic, text, cls = '') => `<button class="row-btn ${cls}" data-friend-act="${act}" aria-label="${text}" data-tip="${text}">${icon(ic)}</button>`;
+    const row = (id) => {
+      const u = user(id); const rel = relation(id);
+      let sub = u.status === 'online' ? 'Online' : 'Offline';
+      let acts = '';
+      if (rel === 'friend') {
+        const inVoice = activeNow().find((a) => a.user === id);
+        if (inVoice) sub = inVoice.room ? `Na voz: ${inVoice.room}` : 'Numa sala de voz';
+        acts = action('dm', 'speech-bubble', 'Conversar') + action('remove', 'multiply', 'Desfazer amizade') + action('block', 'no-entry', 'Bloquear', 'danger');
+      } else if (rel === 'incoming') {
+        sub = 'Pedido recebido';
+        acts = action('accept', 'checkmark', 'Aceitar', 'ok') + action('decline', 'multiply', 'Recusar', 'danger');
+      } else if (rel === 'outgoing') {
+        sub = 'Pedido enviado';
+        acts = action('cancel', 'multiply', 'Cancelar pedido', 'danger');
+      } else if (rel === 'blocked') {
+        sub = 'Bloqueado';
+        acts = `<button class="btn ghost small" data-friend-act="unblock">Desbloquear</button>`;
+      }
+      return `<div class="friend-row" data-user="${id}" ${rel === 'friend' ? 'data-open-dm' : ''}>
+        ${avatar(id, '', rel !== 'blocked')}
+        <div class="friend-text"><strong>${esc(u.name)}${u.handle ? ` <span class="friend-username">@${esc(u.handle)}</span>` : ''}</strong><small>${esc(sub)}</small></div>
+        <div class="friend-actions">${acts}</div>
+      </div>`;
+    };
+
+    box.innerHTML = `
+      <h3 class="section-title"><span>${label}</span><span class="count">${list.length}</span></h3>
+      ${list.length ? list.map(row).join('') : `
+        <div class="empty-state">
+          <span class="sonar-mark"><i style="--i:0"></i><i style="--i:1"></i><i style="--i:2"></i>
+            <span class="mark-tile">${icon('campfire')}</span></span>
+          <p>${empty}</p>
+          ${friendTab === 'online' || friendTab === 'all' ? '<button class="btn primary" data-tab-go="add">Adicionar amigo</button>' : ''}
+        </div>`}`;
+  }
+
+  function activePanel() {
+    const list = activeNow();
+    const items = list.map((a) => `
+      <button class="active-card" ${a.channelId ? `data-go-voice="${a.channelId}" data-go-group="${a.groupId}"` : ''} ${a.channelId ? '' : 'disabled'}>
+        <span class="active-who">${avatar(a.user, 'sm', true)}<strong>${esc(user(a.user).name)}</strong></span>
+        <span class="active-where">${icon('high-volume')}${a.room ? `${esc(a.room)} <small>em ${esc(a.group)}</small>` : 'Numa sala de voz'}</span>
+      </button>`).join('');
+    return `<h3 class="panel-title">Ativo agora</h3>${items || `
+      <div class="active-empty">
+        <strong>Está tudo quieto por enquanto…</strong>
+        <p>Quando um amigo entrar numa sala de voz, ele aparece aqui.</p>
+      </div>`}`;
+  }
+
+  function profilePanel(id) {
+    const u = user(id); const rel = relation(id);
+    const shared = state.groups.filter((g) => g.members.includes(id));
+    const relText = { friend: 'Amigos', incoming: 'Pediu sua amizade', outgoing: 'Pedido enviado', blocked: 'Bloqueado' }[rel] || '';
+    return `
+      <div class="profile">
+        <div class="profile-banner"></div>
+        ${avatar(id, 'xl', true)}
+        <h2>${esc(u.name)}</h2>
+        ${u.handle ? `<p class="handle">@${esc(u.handle)}</p>` : ''}
+        ${relText ? `<span class="pill">${relText}</span>` : ''}
+        ${shared.length ? `<h3 class="mem-section">Grupos em comum <span>${shared.length}</span></h3>
+          ${shared.map((g) => `<button class="ch" data-goto-group="${g.id}">${esc(g.name)}</button>`).join('')}` : ''}
+        <div class="profile-actions" data-user="${id}">
+          ${rel === 'friend' ? '<button class="btn ghost small danger" data-friend-act="remove">Desfazer amizade</button>' : ''}
+          ${!rel && !me.guest && u.handle ? '<button class="btn ghost small" data-friend-act="add">Adicionar amigo</button>' : ''}
+          ${rel === 'incoming' ? '<button class="btn primary small" data-friend-act="accept">Aceitar pedido</button>' : ''}
+          ${rel === 'blocked'
+            ? '<button class="btn ghost small" data-friend-act="unblock">Desbloquear</button>'
+            : '<button class="btn ghost small danger" data-friend-act="block">Bloquear</button>'}
+        </div>
+      </div>`;
+  }
+
+  function selectHome(dmId = null) {
+    state.active.group = HOME;
+    state.active.dm = dmId;
+    if (dmId) delete state.unread[dmId];
+    closeDrawer();
+    query = ''; $('search').value = '';
+    clearReply();
+    save(); renderAll();
+    if (dmId && matchMedia('(min-width: 761px)').matches) $('input').focus();
+  }
+
+  async function openDm(userId) {
+    if (MODE === 'remote') {
+      const out = await attempt(() => api('/api/friends', { method: 'POST', body: { action: 'dm', userId } }));
+      if (!out) return;
+      await attempt(refreshBootstrap);
+      selectHome(out.channelId);
+      return;
+    }
+    if (relation(userId) === 'blocked') return toast('Desbloqueie a pessoa para conversar.');
+    let d = state.dms.find((x) => x.with === userId);
+    if (!d) {
+      d = { id: 'dm-' + uid(), with: userId, lastAt: Date.now() };
+      state.dms.push(d);
+      state.messages[d.id] = [];
+    }
+    selectHome(d.id);
+  }
+
+  const FRIEND_TOASTS = {
+    accept: 'Pedido aceito. Agora vocês são amigos.',
+    decline: 'Pedido recusado',
+    cancel: 'Pedido cancelado',
+    remove: 'Amizade desfeita',
+    block: 'Pessoa bloqueada',
+    unblock: 'Pessoa desbloqueada',
+  };
+
+  async function friendAction(action, userId) {
+    const name = first(user(userId).name);
+    if (action === 'remove' && !confirm(`Desfazer a amizade com ${name}?`)) return;
+    if (action === 'block' && !confirm(`Bloquear ${name}? Vocês deixam de ser amigos e ${name} não consegue mais te mandar mensagem.`)) return;
+    if (MODE === 'remote') {
+      const ok = await attempt(() => api('/api/friends', { method: 'POST', body: { action, userId } }));
+      if (ok === undefined) return;
+      await attempt(refreshBootstrap);
+    } else {
+      const next = { accept: 'friend', decline: null, cancel: null, remove: null, block: 'blocked', unblock: null }[action];
+      if (next) state.friends[userId] = next; else delete state.friends[userId];
+      save();
+    }
+    toast(FRIEND_TOASTS[action]);
+    renderAll();
+  }
+
+  async function sendFriendRequest(form) {
+    const input = form.querySelector('input');
+    const err = form.querySelector('.form-error'); const okEl = form.querySelector('.form-ok');
+    err.hidden = true; okEl.hidden = true;
+    const handle = input.value.trim().replace(/^@/, '').toLowerCase();
+    const fail = (msg) => { err.textContent = msg; err.hidden = false; input.focus(); };
+    if (!handle) return fail('Digite o nome de usuário.');
+    if (me.guest) return fail('Visitantes não adicionam amigos. Crie usuário e senha no seu perfil.');
+    let result; let id;
+    if (MODE === 'remote') {
+      try { ({ status: result, userId: id } = await api('/api/friends', { method: 'POST', body: { action: 'request', handle } })); }
+      catch (e) { return fail(e.message); }
+      await attempt(refreshBootstrap);
+    } else {
+      id = Object.keys(state.users).find((k) => state.users[k].handle === handle);
+      if (handle === me.handle) return fail('Esse é você.');
+      if (!id) return fail(`Ninguém com o usuário @${handle}. Confira se digitou certo.`);
+      const rel = relation(id);
+      if (rel === 'friend') return fail(`Você e ${user(id).name} já são amigos.`);
+      if (rel === 'outgoing') return fail('Pedido já enviado. Agora é esperar.');
+      if (rel === 'blocked') return fail('Desbloqueie a pessoa antes de adicionar.');
+      result = rel === 'incoming' ? 'friend' : 'outgoing';
+      state.friends[id] = result; save();
+      // No demonstração, a pessoa aceita depois de alguns segundos
+      if (result === 'outgoing') setTimeout(() => {
+        if (state.friends[id] !== 'outgoing') return;
+        state.friends[id] = 'friend'; save();
+        toast(`${user(id).name} aceitou seu pedido`);
+        renderRail(); renderSidebar(); if (isHome() && !channel()) renderFriends();
+      }, 4000);
+    }
+    input.value = '';
+    okEl.textContent = result === 'friend' ? `Pronto, você e ${user(id).name} agora são amigos.` : `Pedido enviado para ${user(id).name}.`;
+    okEl.hidden = false;
+    renderRail(); renderSidebar();
+  }
+
+  function findModal() {
+    const people = new Set([...friendIds('friend'), ...state.groups.flatMap((g) => g.members)]);
+    people.delete(ME);
+    for (const id of friendIds('blocked')) people.delete(id);
+    const ids = [...people].sort((a, b) => user(a).name.localeCompare(user(b).name));
+    openModal('Começar conversa', `
+      <label class="field"><span>Com quem?</span><input name="q" autocomplete="off" placeholder="Nome ou usuário" id="find-input"></label>
+      <div class="find-list" id="find-list">
+        ${ids.map((id) => `<button type="button" class="mem pin-item" data-find="${id}" data-name="${esc((user(id).name + ' ' + (user(id).handle || '')).toLowerCase())}">
+          ${avatar(id, 'sm', true)}<span class="mem-text"><strong>${esc(user(id).name)}</strong><small>${relation(id) === 'friend' ? 'Amigo' : 'Do seu grupo'}${user(id).handle ? ` · @${esc(user(id).handle)}` : ''}</small></span></button>`).join('')
+          || '<p class="hint">Adicione amigos ou entre num grupo para começar uma conversa.</p>'}
+      </div>`, null);
+    $('find-input').addEventListener('input', (e) => {
+      const q = e.target.value.trim().toLowerCase();
+      document.querySelectorAll('#find-list [data-find]').forEach((b) => { b.hidden = !!q && !b.dataset.name.includes(q); });
+    });
+  }
+
+  // ---------- Navegação ----------
+  function selectGroup(gid) {
+    state.active.group = gid;
+    closeDrawer();
+    query = ''; $('search').value = '';
+    clearReply();
+    const c = channel(); if (c) delete state.unread[c.id];
+    save(); renderAll();
+  }
+  function selectChannel(cid) {
+    const g = group();
+    if (!g) return;
+    state.active.channel[g.id] = cid;
+    delete state.unread[cid];
+    closeDrawer();
+    query = ''; $('search').value = '';
+    clearReply();
+    save(); renderRail(); renderSidebar(); renderMain(); renderMembers();
+    if (channel().type === 'text' && matchMedia('(min-width: 761px)').matches) $('input').focus();
+  }
+
+  // ---------- Mensagens ----------
+  function addLocalMessage(cid, author, text, extra = {}) {
+    const m = { id: uid(), author, text, ts: Date.now(), reactions: {}, ...extra };
+    (state.messages[cid] ||= []).push(m);
+    const d = dmById(cid); if (d) d.lastAt = m.ts;
+    const c = channel();
+    if (c && cid === c.id && c.type === 'text') {
+      renderMessages({ keepScroll: author !== ME, freshId: m.id });
+    } else {
+      state.unread[cid] = (state.unread[cid] || 0) + 1;
+      renderRail(); renderSidebar();
+    }
+    save();
+    return m;
+  }
+
+  async function postMessage(cid, text, extra = {}) {
+    if (MODE === 'demo') {
+      addLocalMessage(cid, ME, text, extra);
+      simulateReply(cid, text);
+      return true;
+    }
+    const { message } = await api('/api/messages', {
+      method: 'POST',
+      body: { channelId: cid, body: text, image: extra.image, replyTo: extra.replyTo },
+    });
+    if (extra.image) imageCache[message.id] = extra.image;
+    (state.messages[cid] ||= []).push(message);
+    const d = dmById(cid); if (d) { d.lastAt = Date.now(); renderSidebar(); }
+    renderMessages({ freshId: message.id });
+    return true;
+  }
+
+  async function send() {
+    const input = $('input');
+    const text = input.value.trim();
+    if (!text) return;
+    const c = channel();
+    $('send-btn').disabled = true;
+    const ok = await attempt(() => postMessage(c.id, text, replyTo ? { replyTo } : {}));
+    if (ok) {
+      input.value = ''; autosize();
+      clearReply();
+      if (query) { query = ''; $('search').value = ''; renderMessages(); }
+    }
+    updateSend();
+  }
+
+  // Respostas simuladas (só no modo demonstração)
+  const typingNow = {};
+  const CANNED = [
+    'Hahaha verdade', 'Concordo', 'Nem me fala', 'Bora', 'Tô dentro',
+    'Kkkkkk', 'Faz sentido', 'Depois me conta como foi', 'Eita', 'Boa ideia',
+    'Alguém mais acha isso?', 'Não acredito', 'Fechou então', 'Mandou bem',
+  ];
+  function simulateReply(cid, text) {
+    const { g, dm } = findChannel(cid);
+    if (dm && relation(dm.with) === 'blocked') return;
+    const online = dm ? [dm.with] : g.members.filter((id) => id !== ME && user(id).status === 'online');
+    if (!online.length) return;
+    const mentioned = online.find((id) => text.toLowerCase().includes('@' + first(user(id).name).toLowerCase()));
+    if (!mentioned && !dm && Math.random() < 0.35) return;
+    const who = mentioned || pick(online);
+    let reply = /\?\s*$/.test(text) ? pick(['Boa pergunta', 'Acho que sim', 'Não sei, mas descubro', 'Hmm, depende']) : pick(CANNED);
+    if (/\b(oi|olá|ola|bom dia|boa tarde|boa noite|e aí|eai)\b/i.test(text)) reply = pick(['Oi!', 'E aí, tudo certo?', `Fala, ${first(me.name)}`]);
+    setTimeout(() => {
+      typingNow[cid] = who; renderTyping();
+      setTimeout(() => {
+        delete typingNow[cid]; renderTyping();
+        addLocalMessage(cid, who, reply);
+        if (Math.random() < 0.4) {
+          const last = state.messages[cid].filter((m) => m.author === ME).at(-1);
+          if (last) toggleLocalReaction(cid, last.id, pick(QUICK), who);
+        }
+      }, 1200 + Math.random() * 1800);
+    }, 500 + Math.random() * 1200);
+  }
+
+  function renderTyping() {
+    const c = channel();
+    const who = c && typingNow[c.id];
+    $('typing').innerHTML = who ? `<span class="dots"><i></i><i></i><i></i></span><span><strong>${esc(first(user(who).name))}</strong> está digitando…</span>` : '';
+  }
+
+  function toggleLocalReaction(cid, mid, emoji, who = ME) {
+    const m = (state.messages[cid] || []).find((x) => x.id === mid);
+    if (!m) return;
+    const list = (m.reactions[emoji] ||= []);
+    const i = list.indexOf(who);
+    if (i >= 0) list.splice(i, 1); else list.push(who);
+    if (!list.length) delete m.reactions[emoji];
+    save();
+    const c = channel();
+    if (c && cid === c.id) renderMessages({ keepScroll: true });
+  }
+
+  async function toggleReaction(cid, mid, emoji) {
+    toggleLocalReaction(cid, mid, emoji); // resposta imediata na tela
+    if (MODE !== 'remote') return;
+    try { await api('/api/reactions', { method: 'POST', body: { messageId: mid, emoji } }); }
+    catch (err) { toast(err.message); loadMessages(cid); }
+  }
+
+  async function togglePin(cid, mid) {
+    const m = state.messages[cid].find((x) => x.id === mid);
+    const next = !m.pinned;
+    if (MODE === 'remote') {
+      const ok = await attempt(() => api('/api/messages', { method: 'PATCH', body: { id: mid, pinned: next } }));
+      if (ok === undefined) return;
+    }
+    m.pinned = next; save(); renderMessages({ keepScroll: true });
+    toast(next ? 'Mensagem fixada' : 'Mensagem desafixada');
+  }
+
+  async function deleteMessage(cid, mid) {
+    if (MODE === 'remote') {
+      const ok = await attempt(() => api(`/api/messages?id=${mid}`, { method: 'DELETE' }));
+      if (ok === undefined) return;
+    }
+    state.messages[cid] = state.messages[cid].filter((x) => x.id !== mid);
+    save(); renderMessages({ keepScroll: true });
+    toast('Mensagem apagada');
+  }
+
+  function setReply(mid) {
+    const m = (state.messages[channel().id] || []).find((x) => x.id === mid);
+    if (!m) return;
+    replyTo = mid;
+    $('reply-name').textContent = first(user(m.author).name);
+    $('reply-bar').hidden = false;
+    $('input').focus();
+  }
+  function clearReply() { replyTo = null; $('reply-bar').hidden = true; }
+
+  // Vida simulada no modo demonstração
+  function startDemoLoops() {
+    setInterval(() => {
+      if (document.hidden) return;
+      const g = pick(state.groups);
+      if (!g) return;
+      const cur = channel();
+      const texts = g.channels.filter((c) => c.type === 'text' && (!cur || c.id !== cur.id));
+      const online = g.members.filter((id) => id !== ME && user(id).status === 'online');
+      if (!texts.length || !online.length) return;
+      addLocalMessage(pick(texts).id, pick(online), pick(['Alguém online?', 'Olha isso que eu achei', 'Bom dia, gente', 'Quem vai sábado?', 'Kkkkk morri', 'Lembrei de vocês']));
+    }, 45000);
+
+    setInterval(() => {
+      const id = pick(Object.keys(state.users));
+      const u = state.users[id];
+      if (Math.random() < 0.5) u.status = u.status === 'online' ? 'offline' : 'online';
+      save(); renderMembers();
+    }, 70000);
+
+    // Quem está falando (simulado para os outros)
+    setInterval(() => {
+      if (!voice.cid) return;
+      const { c } = findChannel(voice.cid);
+      if (!c) return;
+      let changed = false;
+      for (const id of c.occupants) {
+        if (id === ME) continue;
+        const talking = voice.speaking.has(id);
+        if (talking ? Math.random() < 0.5 : Math.random() < 0.22) {
+          talking ? voice.speaking.delete(id) : voice.speaking.add(id);
+          changed = true;
+        }
+      }
+      if (changed) paintSpeaking();
+    }, 900);
+  }
+
+  // ---------- Voz ----------
+  function sendPresence() {
+    if (MODE !== 'remote') return Promise.resolve();
+    return api('/api/voice', { method: 'POST', body: { channelId: voice.cid, muted: voice.muted, deaf: voice.deaf } }).catch((err) => toast(err.message));
+  }
+
+  async function joinVoice(cid) {
+    if (voice.cid === cid) return;
+    if (voice.cid) leaveVoice(true);
+    const { c } = findChannel(cid);
+    if (!c.occupants.includes(ME)) c.occupants.push(ME);
+    voice.cid = cid;
+    save();
+    renderSidebar(); renderMain(); renderMembers();
+    sendPresence();
+    toast(`Você entrou em ${c.name}`);
+    // Microfone real só para o indicador "falando"; nada sai do navegador.
+    if (navigator.mediaDevices?.getUserMedia) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (voice.cid !== cid) { stream.getTracks().forEach((t) => t.stop()); return; }
+        voice.mic = stream;
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const an = ctx.createAnalyser(); an.fftSize = 512;
+        ctx.createMediaStreamSource(stream).connect(an);
+        voice.analyser = { an, ctx, buf: new Uint8Array(an.fftSize) };
+        applyMute();
+      } catch {
+        toast('Sem acesso ao microfone: você entra só ouvindo.');
+      }
+    }
+  }
+
+  function leaveVoice(silent = false) {
+    if (!voice.cid) return;
+    const { c } = findChannel(voice.cid);
+    if (c) c.occupants = c.occupants.filter((id) => id !== ME);
+    for (const k of ['mic', 'cam', 'screen']) { voice[k]?.getTracks().forEach((t) => t.stop()); voice[k] = null; }
+    voice.analyser?.ctx.close(); voice.analyser = null;
+    voice.speaking.clear();
+    voice.cid = null;
+    syncMediaButtons();
+    save();
+    sendPresence();
+    if (!silent) { toast('Você saiu da sala'); renderSidebar(); renderMain(); renderMembers(); }
+  }
+
+  function applyMute() {
+    voice.mic?.getAudioTracks().forEach((t) => { t.enabled = !(voice.muted || voice.deaf); });
+  }
+
+  function afterVoiceToggle() {
+    applyMute(); renderSidebar();
+    const c = channel();
+    if (c && c.type === 'voice') renderVoice();
+    if (voice.cid) sendPresence();
+  }
+  function toggleMute() {
+    if (voice.deaf) { voice.deaf = false; voice.muted = false; }
+    else voice.muted = !voice.muted;
+    afterVoiceToggle();
+  }
+  function toggleDeaf() {
+    voice.deaf = !voice.deaf;
+    if (!voice.deaf) voice.muted = false;
+    afterVoiceToggle();
+    toast(voice.deaf ? 'Áudio desligado' : 'Áudio ligado');
+  }
+
+  async function toggleCam() {
+    if (voice.cam) { voice.cam.getTracks().forEach((t) => t.stop()); voice.cam = null; }
+    else {
+      try { voice.cam = await navigator.mediaDevices.getUserMedia({ video: true }); }
+      catch { toast('Não deu para abrir a câmera.'); }
+    }
+    syncMediaButtons(); renderVoice();
+  }
+  async function toggleScreen() {
+    if (voice.screen) { voice.screen.getTracks().forEach((t) => t.stop()); voice.screen = null; }
+    else {
+      try {
+        voice.screen = await navigator.mediaDevices.getDisplayMedia({ video: true });
+        voice.screen.getVideoTracks()[0].addEventListener('ended', () => { voice.screen = null; syncMediaButtons(); renderVoice(); });
+      } catch { toast('Compartilhamento de tela cancelado.'); }
+    }
+    syncMediaButtons(); renderVoice();
+  }
+
+  (function meter() {
+    if (voice.analyser && !(voice.muted || voice.deaf)) {
+      const { an, buf } = voice.analyser;
+      an.getByteTimeDomainData(buf);
+      let sum = 0;
+      for (const v of buf) { const x = (v - 128) / 128; sum += x * x; }
+      const loud = Math.sqrt(sum / buf.length) > 0.04;
+      if (loud !== voice.speaking.has(ME)) { loud ? voice.speaking.add(ME) : voice.speaking.delete(ME); paintSpeaking(); }
+    } else if (voice.speaking.has(ME)) { voice.speaking.delete(ME); paintSpeaking(); }
+    requestAnimationFrame(meter);
+  })();
+
+  function paintSpeaking() {
+    document.querySelectorAll('[data-tile]').forEach((t) => t.classList.toggle('speaking', voice.speaking.has(t.dataset.tile)));
+    document.querySelectorAll('.voice-person .avatar').forEach((a) => a.classList.toggle('speaking', voice.speaking.has(a.dataset.user)));
+  }
+
+  // ---------- Modais ----------
+  let modalSubmit = null;
+  let modalOpener = null;
+  function openModal(title, html, onSubmit) {
+    modalOpener = document.activeElement;
+    $('modal-title').textContent = title;
+    $('modal-form').innerHTML = html;
+    modalSubmit = onSubmit;
+    $('modal-back').hidden = false;
+    const f = $('modal-form').querySelector('input:not([type=radio]), button');
+    setTimeout(() => f?.focus(), 30);
+  }
+  function closeModal() {
+    $('modal-back').hidden = true;
+    modalSubmit = null;
+    modalOpener?.focus?.();
+  }
+  const modalError = (msg) => {
+    let el = $('modal-form').querySelector('.form-error');
+    if (!el) { el = document.createElement('p'); el.className = 'form-error'; el.setAttribute('role', 'alert'); $('modal-form').querySelector('.modal-actions')?.before(el); }
+    el.textContent = msg; el.hidden = false;
+  };
+
+  const swatches = (selected) => `<div class="swatches" role="radiogroup" aria-label="Cor">${PALETTES.map(([a, b], i) =>
+    `<button type="button" class="swatch" role="radio" aria-checked="${i === selected}" data-pal="${i}" style="--c1:${a};--c2:${b}" aria-label="Cor ${i + 1}"></button>`).join('')}</div>`;
+  const chosenPal = (form) => +(form.querySelector('[aria-checked="true"]')?.dataset.pal || 0);
+
+  function addGroupModal() {
+    openModal('Crie seu grupo', `
+      <p class="hint">Um grupo é onde você e sua turma se encontram. Crie o seu ou entre num que já existe.</p>
+      <div class="choice">
+        <button type="button" class="choice-item" data-choice="create">${icon('plus')}<span><strong>Criar meu grupo</strong><small>Começa com #geral e uma sala de voz</small></span></button>
+        <button type="button" class="choice-item" data-choice="join">${icon('link')}<span><strong>Entrar com convite</strong><small>Use o link ou código que alguém te mandou</small></span></button>
+      </div>`, null);
+  }
+
+  function newGroupModal() {
+    openModal('Criar grupo', `
+      <label class="field"><span>Nome do grupo</span><input name="name" maxlength="40" required placeholder="ex.: Galera do bairro"></label>
+      <div class="field"><span>Cor</span></div>${swatches(0)}
+      <div class="modal-actions"><button type="button" class="btn ghost" data-close>Cancelar</button><button class="btn primary">Criar</button></div>`,
+    async (fd, form) => {
+      const name = String(fd.get('name')).trim();
+      if (!name) return modalError('Dê um nome ao grupo.');
+      const pal = chosenPal(form);
+      if (MODE === 'remote') {
+        const { groupId } = await api('/api/groups', { method: 'POST', body: { action: 'create', name, pal } });
+        await refreshBootstrap();
+        selectGroup(groupId);
+      } else {
+        const id = 'g-' + uid();
+        const tid = 'c-' + uid();
+        state.groups.push({
+          id, name, pal, owner: ME, invite: uid().slice(0, 8), members: [ME],
+          channels: [
+            { id: tid, type: 'text', name: 'geral', topic: 'Primeiro canal do grupo' },
+            { id: 'v-' + uid(), type: 'voice', name: 'Sala', occupants: [] },
+          ],
+        });
+        state.messages[tid] = [];
+        state.active.channel[id] = tid;
+        selectGroup(id);
+      }
+      toast(`Grupo “${name}” criado. Chame a turma pelo botão de convite.`);
+    });
+  }
+
+  function joinModal() {
+    openModal('Entrar com convite', `
+      <label class="field"><span>Link ou código do convite</span><input name="code" required placeholder="ex.: k3f9x2ab ou o link inteiro" autocomplete="off" spellcheck="false"></label>
+      <div class="modal-actions"><button type="button" class="btn ghost" data-close>Cancelar</button><button class="btn primary">Entrar</button></div>`,
+    async (fd) => {
+      const raw = String(fd.get('code')).trim();
+      const code = (raw.match(/convite=([a-z0-9]+)/i)?.[1] || raw).toLowerCase();
+      if (!code) return modalError('Cole o link ou o código.');
+      if (MODE !== 'remote') return modalError('Convites só funcionam com o banco de dados conectado.');
+      const out = await api('/api/groups', { method: 'POST', body: { action: 'join', code } });
+      await refreshBootstrap();
+      selectGroup(out.groupId);
+      toast(`Você entrou em ${out.name}`);
+    });
+  }
+
+  function newChannelModal(type) {
+    openModal(type === 'voice' ? 'Criar sala de voz' : 'Criar canal', `
+      <div class="seg">
+        <label>${icon('hashtag')}<span>Texto</span><input type="radio" name="type" value="text" ${type === 'text' ? 'checked' : ''}></label>
+        <label>${icon('high-volume')}<span>Voz</span><input type="radio" name="type" value="voice" ${type === 'voice' ? 'checked' : ''}></label>
+      </div>
+      <label class="field"><span>Nome</span><input name="name" maxlength="32" required placeholder="${type === 'voice' ? 'ex.: Resenha' : 'ex.: receitas'}"></label>
+      <div class="modal-actions"><button type="button" class="btn ghost" data-close>Cancelar</button><button class="btn primary">Criar</button></div>`,
+    async (fd) => {
+      const t = fd.get('type');
+      let name = String(fd.get('name')).trim();
+      if (!name) return modalError('Dê um nome.');
+      if (MODE === 'remote') {
+        const { channelId } = await api('/api/channels', { method: 'POST', body: { groupId: group().id, kind: t, name } });
+        await refreshBootstrap();
+        selectChannel(channelId);
+        return;
+      }
+      if (t === 'text') name = name.toLowerCase().replace(/\s+/g, '-').replace(/[^\p{L}\d_-]/gu, '');
+      if (!name) return modalError('Use letras ou números no nome.');
+      const c = t === 'text' ? { id: 'c-' + uid(), type: 'text', name, topic: '' } : { id: 'v-' + uid(), type: 'voice', name, occupants: [] };
+      group().channels.push(c);
+      if (t === 'text') state.messages[c.id] = [];
+      selectChannel(c.id);
+    });
+  }
+
+  function groupModal() {
+    const g = group();
+    const owner = g.owner === ME;
+    const link = `${location.origin}${location.pathname.replace(/[^/]*$/, '')}?convite=${g.invite}`;
+    openModal(g.name, `
+      <p class="hint">${MODE === 'remote'
+        ? 'Mande este link para quem você quer no grupo. Quem abrir entra depois de fazer login.'
+        : 'No modo demonstração o link é só ilustrativo: convites precisam do banco conectado.'}</p>
+      <div class="invite-box"><code>${esc(link)}</code><button type="button" class="btn primary" id="copy-invite">Copiar</button></div>
+      <div class="modal-actions split">
+        ${owner
+          ? '<button type="button" class="btn ghost danger" id="delete-group">Apagar grupo</button>'
+          : '<button type="button" class="btn ghost danger" id="leave-group">Sair do grupo</button>'}
+        <button type="button" class="btn ghost" data-close>Fechar</button>
+      </div>`, null);
+    $('copy-invite').onclick = async () => {
+      try { await navigator.clipboard.writeText(link); toast('Link copiado'); } catch { toast('Não deu para copiar. Selecione o link e copie.'); }
+    };
+    const removeLocal = () => {
+      if (voice.cid && findChannel(voice.cid).g?.id === g.id) leaveVoice(true);
+      state.groups = state.groups.filter((x) => x.id !== g.id);
+      state.active.group = HOME; state.active.dm = null;
+      closeModal(); save(); renderAll();
+    };
+    $('leave-group')?.addEventListener('click', async () => {
+      if (!confirm(`Sair de “${g.name}”? Você pode voltar com um convite.`)) return;
+      if (MODE === 'remote' && (await attempt(() => api('/api/groups', { method: 'POST', body: { action: 'leave', groupId: g.id } }))) === undefined) return;
+      removeLocal(); toast(`Você saiu de ${g.name}`);
+    });
+    $('delete-group')?.addEventListener('click', async () => {
+      if (!confirm(`Apagar “${g.name}” para todo mundo? Canais e mensagens somem e não dá para desfazer.`)) return;
+      if (MODE === 'remote' && (await attempt(() => api('/api/groups', { method: 'POST', body: { action: 'delete', groupId: g.id } }))) === undefined) return;
+      removeLocal(); toast('Grupo apagado');
+    });
+  }
+
+  function settingsModal() {
+    const upgrade = MODE === 'remote' && me.guest ? `
+      <div class="upgrade">
+        <strong>Você entrou como visitante</strong>
+        <p class="hint">Crie usuário e senha para entrar de outros aparelhos. Se sair antes disso, não dá para voltar a esta conta.</p>
+        <div class="field-row">
+          <label class="field"><span>Usuário</span><input name="handle" maxlength="32" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="ex.: joao.lima"></label>
+          <label class="field"><span>Senha</span><input name="password" type="password" minlength="6" autocomplete="new-password"></label>
+        </div>
+      </div>` : '';
+    openModal('Seu perfil', `
+      ${upgrade}
+      <label class="field"><span>Nome de exibição</span><input name="name" maxlength="32" required value="${esc(me.name)}"></label>
+      <div class="field"><span>Cor do avatar</span></div>${swatches(me.pal ?? 0)}
+      <div class="modal-actions">
+        <button type="button" class="btn ghost danger" id="logout">${icon('logout-rounded')} Sair</button>
+        <span class="spacer"></span>
+        ${MODE === 'demo' ? '<button type="button" class="btn ghost" id="reset-data">Zerar dados</button>' : ''}
+        <button class="btn primary">Salvar</button>
+      </div>`,
+    async (fd, form) => {
+      const name = String(fd.get('name')).trim();
+      if (!name) return modalError('O nome não pode ficar vazio.');
+      const pal = chosenPal(form);
+      if (MODE === 'remote') {
+        const handle = String(fd.get('handle') || '').trim();
+        const password = String(fd.get('password') || '');
+        if (handle || password) {
+          if (!handle || password.length < 6) return modalError('Para criar a conta, preencha usuário e uma senha de pelo menos 6 caracteres.');
+          const { user: u } = await api('/api/auth', { method: 'POST', body: { action: 'upgrade', handle, password } });
+          me = u;
+          toast('Conta criada. Agora você entra com usuário e senha.');
+        }
+        const { user: u } = await api('/api/auth', { method: 'POST', body: { action: 'profile', name, pal } });
+        me = u;
+      } else {
+        me.name = name;
+        me.pal = pal;
+        localStorage.setItem('roda-user', JSON.stringify(me));
+      }
+      renderAll();
+      toast('Perfil atualizado');
+    });
+    $('logout').onclick = async () => {
+      if (MODE === 'remote' && me.guest && !confirm('Você é visitante. Se sair agora, não consegue voltar para esta conta. Sair mesmo assim?')) return;
+      leaveVoice(true);
+      if (MODE === 'remote') await api('/api/auth', { method: 'POST', body: { action: 'logout' } }).catch(() => {});
+      else localStorage.removeItem('roda-user');
+      location.href = 'index.html?sair=1';
+    };
+    $('reset-data')?.addEventListener('click', () => {
+      if (!confirm('Apagar as mensagens e grupos criados neste navegador e voltar ao começo?')) return;
+      leaveVoice(true);
+      localStorage.removeItem(STORE);
+      location.reload();
+    });
+  }
+
+  function pinsModal() {
+    const list = (state.messages[channel().id] || []).filter((m) => m.pinned);
+    openModal('Mensagens fixadas', list.length
+      ? list.map((m) => `<button type="button" class="mem pin-item" data-jump="${m.id}">${avatar(m.author, 'sm')}<span class="mem-text"><strong>${esc(user(m.author).name)}</strong><small>${esc(m.text.slice(0, 80) || 'imagem')}</small></span></button>`).join('')
+      : '<p class="hint">Nada fixado aqui ainda. Passe o mouse numa mensagem e use o alfinete.</p>', null);
+  }
+
+  // ---------- Diversos ----------
+  let toastTimer;
+  function toast(msg) {
+    const t = $('toast');
+    t.textContent = msg;
+    t.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.remove('show'), 2800);
+  }
+
+  function autosize() {
+    const i = $('input');
+    i.style.height = 'auto';
+    i.style.height = Math.min(i.scrollHeight, 180) + 'px';
+  }
+  function updateSend() { $('send-btn').disabled = !$('input').value.trim(); }
+
+  function syncThemeIcon() {
+    const dark = document.documentElement.getAttribute('data-theme') === 'dark';
+    $('theme-icon').style.setProperty('--src', `url(${ICON(dark ? 'sun' : 'crescent-moon')})`);
+  }
+
+  function openDrawer() { $('app').classList.add('drawer'); }
+  function closeDrawer() { $('app').classList.remove('drawer'); }
+
+  function insertAtCursor(text) {
+    const i = $('input');
+    const s = i.selectionStart ?? i.value.length;
+    i.value = i.value.slice(0, s) + text + i.value.slice(i.selectionEnd ?? s);
+    i.selectionStart = i.selectionEnd = s + text.length;
+    i.focus(); autosize(); updateSend();
+  }
+
+  function shrinkImage(file) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        const max = 900;
+        const k = Math.min(1, max / Math.max(img.width, img.height));
+        const cv = document.createElement('canvas');
+        cv.width = Math.round(img.width * k); cv.height = Math.round(img.height * k);
+        cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+        URL.revokeObjectURL(img.src);
+        resolve(cv.toDataURL('image/jpeg', 0.8));
+      };
+      img.onerror = reject;
+      img.src = URL.createObjectURL(file);
+    });
+  }
+
+  function showDemoBanner(health) {
+    const reason = !health
+      ? 'o servidor da API não respondeu'
+      : health.db === 'missing'
+        ? 'o banco de dados não está conectado (falta DATABASE_URL)'
+        : health.db === 'schema_missing'
+          ? 'o banco está conectado, mas as tabelas não foram criadas (npm run db:migrate)'
+          : 'não foi possível falar com o banco de dados';
+    $('demo-banner').innerHTML = `<strong>Modo demonstração</strong><span>Motivo: ${esc(reason)}. Os dados ficam só neste navegador e as outras pessoas são simuladas.</span>`;
+    $('demo-banner').hidden = false;
+  }
+
+  // ---------- Eventos ----------
+  function bindEvents() {
+    $('rail').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-group]');
+      if (b) return selectGroup(b.dataset.group);
+      if (e.target.closest('#add-group')) return addGroupModal();
+      if (e.target.closest('.home')) selectHome(null);
+    });
+
+    $('channels').addEventListener('click', (e) => {
+      const nc = e.target.closest('[data-new-channel]');
+      if (nc) return newChannelModal(nc.dataset.newChannel);
+      if (e.target.closest('[data-new-dm]')) return findModal();
+      if (e.target.closest('[data-friends]')) return selectHome(null);
+      const dm = e.target.closest('[data-dm]');
+      if (dm) return selectHome(dm.dataset.dm);
+      const ch = e.target.closest('[data-channel]');
+      if (ch) selectChannel(ch.dataset.channel);
+    });
+    $('channels').addEventListener('dblclick', (e) => {
+      const ch = e.target.closest('[data-channel]');
+      if (!ch) return;
+      const { c } = findChannel(ch.dataset.channel);
+      if (c?.type === 'voice') joinVoice(c.id);
+    });
+
+    $('find-btn').addEventListener('click', findModal);
+    $('friend-tabs').addEventListener('click', (e) => {
+      const t = e.target.closest('[data-tab]');
+      if (!t) return;
+      friendTab = t.dataset.tab; renderFriends();
+    });
+    $('friends-list').addEventListener('click', (e) => {
+      const go = e.target.closest('[data-tab-go]');
+      if (go) { friendTab = go.dataset.tabGo; return renderFriends(); }
+      const row = e.target.closest('[data-user]');
+      if (!row) return;
+      const act = e.target.closest('[data-friend-act]');
+      if (act) {
+        const a = act.dataset.friendAct;
+        return a === 'dm' ? openDm(row.dataset.user) : friendAction(a, row.dataset.user);
+      }
+      if (row.hasAttribute('data-open-dm') && !e.target.closest('button')) openDm(row.dataset.user);
+    });
+    $('friends-list').addEventListener('input', (e) => { if (e.target.id === 'friend-search') renderFriends(); });
+    $('friends-list').addEventListener('submit', (e) => {
+      if (e.target.id !== 'add-friend-form') return;
+      e.preventDefault(); sendFriendRequest(e.target);
+    });
+
+    $('messages').addEventListener('click', (e) => {
+      const art = e.target.closest('.msg');
+      const sp = e.target.closest('.spoiler');
+      if (sp) { sp.classList.toggle('open'); return; }
+      const who = e.target.closest('[data-user]');
+      if (who && !e.target.closest('.reply-ref')) {
+        const id = who.dataset.user;
+        if (id !== ME) insertAtCursor('@' + first(user(id).name) + ' ');
+        return;
+      }
+      if (!art) return;
+      const cid = channel().id; const mid = art.dataset.id;
+      const r = e.target.closest('[data-react]');
+      if (r) return toggleReaction(cid, mid, r.dataset.react);
+      const act = e.target.closest('[data-act]')?.dataset.act;
+      // Telas de toque não têm "passar o mouse": um toque mostra as ações
+      if (!act && matchMedia('(hover: none)').matches) {
+        document.querySelectorAll('.msg.tapped').forEach((x) => x !== art && x.classList.remove('tapped'));
+        art.classList.toggle('tapped');
+        return;
+      }
+      if (act === 'reply') setReply(mid);
+      if (act === 'pin') togglePin(cid, mid);
+      if (act === 'delete' && confirm('Apagar esta mensagem? Não dá para desfazer.')) deleteMessage(cid, mid);
+    });
+
+    $('members').addEventListener('click', (e) => {
+      const fa = e.target.closest('[data-friend-act]');
+      if (fa) {
+        const id = fa.closest('[data-user]').dataset.user;
+        const a = fa.dataset.friendAct;
+        if (a === 'add') {
+          friendTab = 'add'; selectHome(null);
+          const inp = $('friends-list').querySelector('input');
+          if (inp) { inp.value = user(id).handle || ''; sendFriendRequest($('add-friend-form')); }
+          return;
+        }
+        return friendAction(a, id);
+      }
+      const gg = e.target.closest('[data-goto-group]');
+      if (gg) return selectGroup(gg.dataset.gotoGroup);
+      const gv = e.target.closest('[data-go-voice]');
+      if (gv) {
+        state.active.group = gv.dataset.goGroup; state.active.channel[gv.dataset.goGroup] = gv.dataset.goVoice;
+        closeDrawer(); save(); renderAll();
+        return;
+      }
+      const m = e.target.closest('.mem');
+      if (!m) return;
+      const id = m.dataset.user;
+      if (id === ME) return settingsModal();
+      const c = channel();
+      if (c && c.type === 'text') insertAtCursor('@' + first(user(id).name) + ' ');
+    });
+
+    $('composer').addEventListener('submit', (e) => { e.preventDefault(); send(); });
+    $('input').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+      if (e.key === 'Escape' && replyTo) clearReply();
+    });
+    $('input').addEventListener('input', () => { autosize(); updateSend(); });
+    $('reply-cancel').addEventListener('click', clearReply);
+
+    $('attach-btn').addEventListener('click', () => $('file-input').click());
+    $('file-input').addEventListener('change', async (e) => {
+      const files = [...e.target.files];
+      e.target.value = '';
+      for (const f of files) {
+        if (!f.type.startsWith('image/')) { toast('Por enquanto só dá para mandar imagens.'); continue; }
+        try {
+          const data = await shrinkImage(f);
+          const ok = await attempt(() => postMessage(channel().id, $('input').value.trim(), { image: data }));
+          if (ok) { $('input').value = ''; autosize(); updateSend(); }
+        } catch { toast('Não deu para ler essa imagem.'); }
+      }
+    });
+
+    const pop = $('emoji-pop');
+    pop.innerHTML = EMOJIS.map((em) => `<button type="button" data-emoji="${em}" aria-label="${em}">${em}</button>`).join('');
+    $('emoji-btn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      pop.hidden = !pop.hidden;
+      $('emoji-btn').setAttribute('aria-expanded', String(!pop.hidden));
+    });
+    pop.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-emoji]');
+      if (b) { insertAtCursor(b.dataset.emoji); pop.hidden = true; }
+    });
+    document.addEventListener('click', (e) => {
+      if (!pop.hidden && !e.target.closest('.emoji-anchor')) pop.hidden = true;
+    });
+
+    $('search').addEventListener('input', (e) => { query = e.target.value; renderMessages(); });
+
+    $('mic-btn').addEventListener('click', toggleMute);
+    $('deaf-btn').addEventListener('click', toggleDeaf);
+    $('settings-btn').addEventListener('click', settingsModal);
+    $('me-btn').addEventListener('click', settingsModal);
+    $('invite-btn').addEventListener('click', groupModal);
+    $('pins-btn').addEventListener('click', pinsModal);
+    $('members-btn').addEventListener('click', () => { state.showMembers = !state.showMembers; save(); renderHeader(); });
+    $('theme-btn').addEventListener('click', () => {
+      const root = document.documentElement;
+      const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      root.setAttribute('data-theme', next);
+      localStorage.setItem('roda-theme', next);
+      syncThemeIcon();
+    });
+
+    $('join-btn').addEventListener('click', () => joinVoice(channel().id));
+    $('ctrl-mic').addEventListener('click', toggleMute);
+    $('ctrl-cam').addEventListener('click', toggleCam);
+    $('ctrl-screen').addEventListener('click', toggleScreen);
+    $('ctrl-leave').addEventListener('click', () => leaveVoice());
+    $('voice-bar-leave').addEventListener('click', () => leaveVoice());
+    $('voice-bar-cam').addEventListener('click', toggleCam);
+    $('voice-bar-screen').addEventListener('click', toggleScreen);
+    $('voice-bar').addEventListener('click', (e) => {
+      if (e.target.closest('button') || !voice.cid) return;
+      const { g } = findChannel(voice.cid);
+      if (!g) return;
+      state.active.group = g.id; state.active.channel[g.id] = voice.cid;
+      save(); renderAll();
+    });
+
+    $('drawer-btn').addEventListener('click', openDrawer);
+    $('scrim').addEventListener('click', closeDrawer);
+
+    $('modal-close').addEventListener('click', closeModal);
+    $('modal-back').addEventListener('click', (e) => {
+      if (e.target === $('modal-back') || e.target.closest('[data-close]')) return closeModal();
+      const choice = e.target.closest('.choice-item');
+      if (choice) return (choice.dataset.choice === 'create' ? newGroupModal : joinModal)();
+      const sw = e.target.closest('.swatch');
+      if (sw) sw.parentElement.querySelectorAll('.swatch').forEach((s) => s.setAttribute('aria-checked', String(s === sw)));
+      const fnd = e.target.closest('[data-find]');
+      if (fnd) { closeModal(); return openDm(fnd.dataset.find); }
+      const jump = e.target.closest('[data-jump]');
+      if (jump) {
+        closeModal();
+        const el = document.querySelector(`.msg[data-id="${jump.dataset.jump}"]`);
+        el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        el?.classList.add('fresh');
+      }
+    });
+    $('modal-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!modalSubmit) return closeModal();
+      const submitBtn = e.target.querySelector('.btn.primary');
+      if (submitBtn) submitBtn.disabled = true;
+      try {
+        const result = await modalSubmit(new FormData(e.target), e.target);
+        if (result !== false && !e.target.querySelector('.form-error:not([hidden])')) closeModal();
+      } catch (err) {
+        modalError(err.message || 'Algo deu errado.');
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
+      }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      if (!$('modal-back').hidden) closeModal();
+      else if (!$('emoji-pop').hidden) $('emoji-pop').hidden = true;
+      else closeDrawer();
+    });
+
+    window.addEventListener('pagehide', () => {
+      if (MODE === 'remote' && voice.cid) {
+        navigator.sendBeacon('/api/voice', new Blob([JSON.stringify({ channelId: null })], { type: 'application/json' }));
+      }
+    });
+  }
+
+  // ---------- Início ----------
+  async function boot() {
+    bindEvents();
+    syncThemeIcon();
+
+    let health = null;
+    try {
+      const r = await fetch('/api/health', { cache: 'no-store' });
+      health = r.ok ? await r.json() : null;
+    } catch {}
+
+    if (health && health.db === 'ok') {
+      const { user: u } = await api('/api/auth').catch(() => ({ user: null }));
+      if (!u) { location.replace('index.html'); return; }
+      MODE = 'remote';
+      me = u; ME = u.id;
+      let saved = {};
+      try { saved = JSON.parse(localStorage.getItem(ACTIVE)) || {}; } catch {}
+      state = {
+        users: {}, groups: [], messages: {}, unread: {}, voiceState: {},
+        friends: {}, dms: [], activeNow: [],
+        active: saved.active || { group: HOME, dm: null, channel: {} },
+        showMembers: saved.showMembers ?? true,
+      };
+      try {
+        await refreshBootstrap();
+      } catch (err) {
+        toast(`Não deu para carregar seus grupos: ${err.message}`);
+      }
+      const code = sessionStorage.getItem('roda-invite');
+      if (code) {
+        sessionStorage.removeItem('roda-invite');
+        await attempt(async () => {
+          const out = await api('/api/groups', { method: 'POST', body: { action: 'join', code } });
+          await refreshBootstrap();
+          state.active.group = out.groupId;
+          toast(`Você entrou em ${out.name}`);
+        });
+      }
+      startRemoteLoops();
+    } else {
+      MODE = 'demo';
+      try { me = JSON.parse(localStorage.getItem('roda-user')); } catch {}
+      if (!me || !me.name) { location.replace('index.html'); return; }
+      ME = 'me';
+      try { state = JSON.parse(localStorage.getItem(STORE)); } catch {}
+      if (!state || !state.groups) state = seed();
+      // Dados salvos antes de existir a página de Amigos: completa com o exemplo
+      if (!state.friends || !state.dms) {
+        const s0 = seed();
+        for (const [id, u] of Object.entries(s0.users)) state.users[id] = { ...u, ...state.users[id], handle: state.users[id]?.handle || u.handle };
+        state.friends = s0.friends; state.dms = s0.dms;
+        for (const d of s0.dms) state.messages[d.id] = s0.messages[d.id];
+      }
+      state.voiceState ||= {};
+      normalizeActive();
+      state.groups.forEach((g) => g.channels.forEach((c) => { if (c.type === 'voice') c.occupants = c.occupants.filter((id) => id !== ME); }));
+      showDemoBanner(health);
+      startDemoLoops();
+    }
+
+    // Em telas médias e pequenas a lista de membros flutua sobre o chat: começa fechada.
+    if (matchMedia('(max-width: 900px)').matches) state.showMembers = false;
+    const c = channel(); if (c) delete state.unread[c.id];
+    save();
+    $('app').classList.remove('loading');
+    renderAll();
+    updateSend();
+    if (me.guest && !sessionStorage.getItem('roda-guest-hint') && !$('toast').classList.contains('show')) {
+      sessionStorage.setItem('roda-guest-hint', '1');
+      toast('Você entrou como visitante');
+    }
+  }
+
+  boot();
+})();
