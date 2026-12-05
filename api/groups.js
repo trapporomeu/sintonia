@@ -25,11 +25,17 @@ const actions = {
         returning id
       ), m as (
         insert into group_members (group_id, user_id, role) select id, ${me.id}, 'owner' from g
-      ), c as (
-        insert into channels (group_id, kind, name, topic, position)
-        select id, 'text', 'geral', 'Primeiro canal do grupo', 0 from g
+      ), k as (
+        insert into categories (group_id, name, position)
+        select id, 'Canais de texto', 0 from g
         union all
-        select id, 'voice', 'Sala', '', 1 from g
+        select id, 'Canais de voz', 1 from g
+        returning id, name
+      ), c as (
+        insert into channels (group_id, kind, name, topic, position, category_id)
+        select g.id, 'text', 'geral', 'Primeiro canal do grupo', 0, k.id from g, k where k.name = 'Canais de texto'
+        union all
+        select g.id, 'voice', 'Sala', '', 1, k.id from g, k where k.name = 'Canais de voz'
       )
       select id from g`;
     return { status: 201, body: { groupId: g.id } };

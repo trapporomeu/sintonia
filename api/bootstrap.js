@@ -10,13 +10,16 @@ export default route({
     const me = await requireUser(req);
     const sql = getSql();
 
-    const [groups, channels, members, voice, unread, rels, blocked, dms, active] = await sql.transaction([
+    const [groups, channels, categories, members, voice, unread, rels, blocked, dms, active] = await sql.transaction([
       sql`select g.id, g.name, g.palette, g.owner_id, g.invite_code, m.role
           from groups g join group_members m on m.group_id = g.id and m.user_id = ${me.id}
           order by m.joined_at`,
-      sql`select c.id, c.group_id, c.kind, c.name, c.topic
+      sql`select c.id, c.group_id, c.kind, c.name, c.topic, c.category_id
           from channels c join group_members m on m.group_id = c.group_id and m.user_id = ${me.id}
           order by c.position, c.created_at`,
+      sql`select k.id, k.group_id, k.name
+          from categories k join group_members m on m.group_id = k.group_id and m.user_id = ${me.id}
+          order by k.position, k.created_at`,
       sql`select gm.group_id, u.id, u.handle, u.display_name, u.palette, u.is_guest, ${sql.unsafe(PROFILE_COLS)},
                  (u.last_seen_at > now() - interval '2 minutes') as online
           from group_members gm join users u on u.id = gm.user_id
@@ -120,11 +123,13 @@ export default route({
         owner: g.owner_id,
         invite: g.invite_code,
         members: membersByGroup[g.id] || [],
+        categories: categories.filter((k) => k.group_id === g.id).map((k) => ({ id: k.id, name: k.name })),
         channels: channels.filter((c) => c.group_id === g.id).map((c) => ({
           id: c.id,
           type: c.kind,
           name: c.name,
           topic: c.topic,
+          category: c.category_id || null,
           occupants: occupants[c.id] || [],
         })),
       })),

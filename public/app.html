@@ -111,7 +111,7 @@
             <span class="icon" style="--src:url(assets/icons/groups.png)"></span>
           </button>
           <label class="search">
-            <input id="search" type="search" placeholder="Buscar" aria-label="Buscar mensagens">
+            <input id="search" type="search" placeholder="Buscar (de:nome)" aria-label="Buscar mensagens. Use de:nome para filtrar por quem escreveu">
             <span class="icon" style="--src:url(assets/icons/search.png)"></span>
           </label>
         </div>
@@ -131,6 +131,8 @@
       <section class="chat" id="chat-view" hidden>
         <div class="messages" id="messages" aria-live="polite"></div>
         <div class="composer-wrap">
+          <button type="button" class="jump-latest" id="jump-latest" hidden>Voltar ao fim
+            <span class="icon" style="--src:url(assets/icons/chevron-down.png)"></span></button>
           <div class="reply-bar" id="reply-bar" hidden>
             <span>Respondendo a <strong id="reply-name"></strong></span>
             <button class="icon-btn xs" id="reply-cancel" aria-label="Cancelar resposta">

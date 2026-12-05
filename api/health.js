@@ -14,8 +14,13 @@ export default route({
     }
     try {
       const sql = getSql();
-      const [{ ok }] = await sql`select to_regclass('public.messages') is not null as ok`;
+      const [{ ok, current }] = await sql`
+        select to_regclass('public.messages') is not null as ok,
+               to_regclass('public.categories') is not null
+               and exists (select 1 from information_schema.columns where table_name = 'messages' and column_name = 'edited_at') as current`;
       if (!ok) return send(res, 200, { db: 'schema_missing', message: 'Banco conectado, mas sem tabelas. Rode npm run db:migrate.' });
+      // Código novo com banco antigo: avisa em vez de quebrar a tela
+      if (!current) return send(res, 200, { db: 'schema_missing', message: 'O banco precisa das atualizações novas (categorias e mensagens editadas). Rode npm run db:migrate.' });
       return send(res, 200, { db: 'ok', voice: hasSignal() });
     } catch (err) {
       console.error('[health]', err);

@@ -1,7 +1,9 @@
-// GET    /api/messages?channel=ID         -> últimas 100 mensagens (e marca o canal como lido)
-// GET    /api/messages?image=ID           -> imagem de uma mensagem (data URL)
+// GET    /api/messages?channel=ID              -> últimas 100 mensagens (e marca o canal como lido)
+// GET    /api/messages?channel=ID&before=MSG   -> as 100 anteriores a uma mensagem (histórico)
+// GET    /api/messages?channel=ID&q=texto&from=nome -> busca (até 50, mais novas primeiro)
+// GET    /api/messages?image=ID                -> imagem de uma mensagem (data URL)
 // POST   /api/messages { channelId, body, image?, replyTo? }
-// PATCH  /api/messages { id, pinned }
+// PATCH  /api/messages { id, pinned }  ou  { id, body }  (editar: só quem escreveu)
 // DELETE /api/messages?id=ID              -> só quem escreveu ou o dono do grupo
 // Vale para canais de grupo e para conversas diretas (canal do tipo 'dm').
 import { getSql } from '../lib/db.js';
@@ -19,6 +21,7 @@ function shape(m, reactions) {
     replyTo: m.reply_to,
     pinned: m.pinned,
     ts: new Date(m.created_at).getTime(),
+    edited: m.edited_at ? new Date(m.edited_at).getTime() : null,
     reactions: reactions[m.id] || {},
   };
 }
@@ -51,25 +54,58 @@ export default route({
 
     const channelId = uuid(q.get('channel'), 'canal');
     await requireChannelAccess(me.id, channelId);
+    const COLS = sql.unsafe('id, author_id, body, image_data is not null as has_image, reply_to, pinned, created_at, edited_at');
 
-    const [rows, , reacts] = await sql.transaction([
-      sql`select * from (
-            select id, author_id, body, image_data is not null as has_image, reply_to, pinned, created_at
-            from messages where channel_id = ${channelId}
-            order by created_at desc limit ${PAGE}
-          ) t order by created_at`,
-      sql`insert into read_state (user_id, channel_id, last_read_at) values (${me.id}, ${channelId}, now())
-          on conflict (user_id, channel_id) do update set last_read_at = now()`,
-      sql`select r.message_id, r.emoji, array_agg(r.user_id order by r.created_at) as users
-          from reactions r join messages m on m.id = r.message_id
-          where m.channel_id = ${channelId}
-            and m.id in (select id from messages where channel_id = ${channelId} order by created_at desc limit ${PAGE})
-          group by r.message_id, r.emoji`,
-    ]);
+    let rows;
+    let search = false;
+    const term = (q.get('q') || '').trim().slice(0, 100);
+    const from = (q.get('from') || '').trim().toLowerCase().replace(/^@/, '').slice(0, 40);
+    if (term || from) {
+      // Busca no histórico inteiro do canal; "de:nome" filtra pelo autor
+      search = true;
+      const escLike = (v) => v.replace(/[\\%_]/g, (c) => '\\' + c);
+      const like = '%' + escLike(term) + '%';
+      const fromLike = escLike(from) + '%';
+      rows = await sql`
+        select ${COLS} from messages m
+        where channel_id = ${channelId}
+          and (${term} = '' or body ilike ${like})
+          and (${from} = '' or author_id in (
+                select id from users where handle = ${from} or lower(display_name) like ${fromLike}))
+        order by created_at desc limit 50`;
+      rows.reverse();
+    } else if (q.get('before')) {
+      const before = uuid(q.get('before'), 'mensagem');
+      rows = await sql`
+        select * from (
+          select ${COLS} from messages
+          where channel_id = ${channelId}
+            and created_at < (select created_at from messages where id = ${before} and channel_id = ${channelId})
+          order by created_at desc limit ${PAGE}
+        ) t order by created_at`;
+    } else {
+      [rows] = await sql.transaction([
+        sql`select * from (
+              select ${COLS} from messages where channel_id = ${channelId}
+              order by created_at desc limit ${PAGE}
+            ) t order by created_at`,
+        sql`insert into read_state (user_id, channel_id, last_read_at) values (${me.id}, ${channelId}, now())
+            on conflict (user_id, channel_id) do update set last_read_at = now()`,
+      ]);
+    }
+
+    const ids = rows.map((m) => m.id);
+    const reacts = ids.length ? await sql`
+      select r.message_id, r.emoji, array_agg(r.user_id order by r.created_at) as users
+      from reactions r where r.message_id = any(${ids}::uuid[])
+      group by r.message_id, r.emoji` : [];
 
     const reactions = {};
     for (const r of reacts) (reactions[r.message_id] ||= {})[r.emoji] = r.users;
-    send(res, 200, { messages: rows.map((m) => shape(m, reactions)) });
+    send(res, 200, {
+      messages: rows.map((m) => shape(m, reactions)),
+      more: !search && rows.length === PAGE,
+    });
   },
 
   async POST(req, res) {
@@ -92,7 +128,7 @@ export default route({
       insert into messages (channel_id, author_id, body, image_data, reply_to)
       values (${channelId}, ${me.id}, ${text}, ${image},
               (select id from messages where id = ${replyTo} and channel_id = ${channelId}))
-      returning id, author_id, body, image_data is not null as has_image, reply_to, pinned, created_at`;
+      returning id, author_id, body, image_data is not null as has_image, reply_to, pinned, created_at, edited_at`;
     await sql`insert into read_state (user_id, channel_id, last_read_at) values (${me.id}, ${channelId}, now())
               on conflict (user_id, channel_id) do update set last_read_at = now()`;
     send(res, 201, { message: shape(m, {}) });
@@ -103,6 +139,14 @@ export default route({
     const sql = getSql();
     const body = await readJson(req);
     const m = await messageWithAccess(sql, me.id, uuid(body.id));
+    if (typeof body.body === 'string') {
+      if (m.author_id !== me.id) throw new HttpError(403, 'forbidden', 'Só quem escreveu pode editar.');
+      const text = body.body.trim();
+      if (!text) throw new HttpError(400, 'invalid', 'Mensagem vazia.');
+      if (text.length > 4000) throw new HttpError(400, 'invalid', 'Mensagem longa demais (máximo 4000 caracteres).');
+      const [row] = await sql`update messages set body = ${text}, edited_at = now() where id = ${m.id} returning edited_at`;
+      return send(res, 200, { ok: true, edited: new Date(row.edited_at).getTime() });
+    }
     await sql`update messages set pinned = ${!!body.pinned} where id = ${m.id}`;
     send(res, 200, { ok: true });
   },

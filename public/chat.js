@@ -8,8 +8,8 @@
 //           simuladas e uma faixa no topo explica o motivo.
 //
 // Voz: a presença na sala (quem está, quem silenciou) passa pelo banco.
-// Microfone, câmera e tela aparecem só na sua tela; transmitir áudio e vídeo
-// entre pessoas precisaria de WebRTC, que este projeto ainda não tem.
+// Áudio, câmera e tela vão direto entre os navegadores (p2p.js, WebRTC),
+// quando a sinalização está configurada (SIGNAL_URL na Vercel).
 
 (() => {
   'use strict';
@@ -43,6 +43,13 @@
   const voice = { cid: null, muted: false, deaf: false, cam: null, screen: null, mic: null, analyser: null, speaking: new Set(),
     mesh: null, remote: {}, meters: {} };   // mesh: ligações P2P; remote[id] = { cam, screen }; meters[id] = medidor de voz
   let P2P = false;        // a sinalização está configurada? (áudio e vídeo de verdade, direto entre navegadores)
+  let editing = null;     // { cid, mid, text } mensagem sendo editada
+  const more = {};        // cid -> ainda há mensagens antigas no servidor
+  const loadingOlder = {};
+  const newMark = {};     // cid -> { count, id } onde começa o "Novas"
+  const embedCache = {};  // url -> prévia do link (ou { none: true })
+  const searchRes = {};   // cid -> { key, list } resultado da busca no servidor
+  let stickBottom = true; // a conversa está no fim? (mantém no fim quando imagens carregam)
 
   // ---------- API ----------
   async function api(path, { method = 'GET', body } = {}) {
@@ -108,6 +115,7 @@
     const memes = [
       msg('bruno', 'Quando o despertador toca no domingo achando que é segunda', 6 * h, { reactions: { '😂': ['carla', 'diego', 'ana'] } }),
       msg('diego', 'kkkkkkk real demais', 5 * h),
+      msg('carla', 'Clássico da internet: https://youtu.be/dQw4w9WgXcQ', 4 * h, { reactions: { '😂': ['bruno'] } }),
     ];
     const estudos = [
       msg('elisa', 'Prova de cálculo é dia 12. Vamos estudar juntos na sala de voz?', 2 * d),
@@ -296,6 +304,23 @@
       <div class="rail-item rail-action"><button class="rail-button" id="add-group" data-tip="Criar ou entrar num grupo" aria-label="Criar ou entrar num grupo">${icon('plus')}</button></div>`;
   }
 
+  // ---------- Categorias ----------
+  const isOwner = (g) => !!g && g.owner === ME;
+  const COLLAPSED = 'roda-collapsed';
+  const collapsed = new Set((() => { try { return JSON.parse(localStorage.getItem(COLLAPSED)) || []; } catch { return []; } })());
+  function toggleCategory(id) {
+    if (collapsed.has(id)) collapsed.delete(id); else collapsed.add(id);
+    localStorage.setItem(COLLAPSED, JSON.stringify([...collapsed]));
+    renderSidebar();
+  }
+  // Dados do modo demonstração salvos antes das categorias: cria as duas de sempre
+  function ensureCategories(g) {
+    if (g.categories) return;
+    const t = { id: 'k-' + uid(), name: 'Canais de texto' }, v = { id: 'k-' + uid(), name: 'Canais de voz' };
+    g.categories = [t, v];
+    for (const c of g.channels) if (c.category === undefined) c.category = c.type === 'voice' ? v.id : t.id;
+  }
+
   function renderSidebar() {
     const g = group(); const cur = channel();
     $('group-name').textContent = g ? g.name : 'Sintonia';
@@ -319,27 +344,40 @@
           <button data-new-dm aria-label="Começar conversa" data-tip="Começar conversa">${icon('plus')}</button></h3>
         ${state.dms.length ? [...state.dms].sort((a, b) => b.lastAt - a.lastAt).map(dmBtn).join('') : '<p class="side-empty">Suas conversas aparecem aqui.</p>'}`;
     } else {
-      const text = g.channels.filter((c) => c.type === 'text');
-      const vox = g.channels.filter((c) => c.type === 'voice');
+      ensureCategories(g);
+      const owner = isOwner(g);
       const chBtn = (c) => {
         const n = state.unread[c.id] || 0;
         const count = c.type === 'voice' && c.occupants.length ? `<span class="count">${c.occupants.length}</span>` : '';
-        return `<button class="ch ${cur && c.id === cur.id ? 'active' : ''} ${n ? 'unread' : ''} ${voice.cid === c.id ? 'connected' : ''}" data-channel="${c.id}">
+        const acts = [
+          c.type === 'text' ? `<span class="ch-act" role="button" tabindex="-1" data-invite aria-label="Convidar" data-tip="Convidar">${icon('invite')}</span>` : '',
+          owner ? `<span class="ch-act" role="button" tabindex="-1" data-edit-channel="${c.id}" aria-label="Editar canal" data-tip="Editar canal">${icon('settings')}</span>` : '',
+        ].join('');
+        return `<button class="ch ${cur && c.id === cur.id ? 'active' : ''} ${n ? 'unread' : ''} ${voice.cid === c.id ? 'connected' : ''}" data-channel="${c.id}" ${owner ? 'draggable="true"' : ''}>
           ${icon(c.type === 'text' ? 'hashtag' : 'high-volume')}<span>${esc(c.name)}</span>
           ${n ? `<span class="badge" aria-label="${n} não lidas">${n}</span>` : count}
-          ${c.type === 'text' ? `<span class="ch-actions"><span class="ch-act" role="button" tabindex="-1" data-invite aria-label="Convidar" data-tip="Convidar">${icon('invite')}</span></span>` : ''}
+          ${acts ? `<span class="ch-actions">${acts}</span>` : ''}
         </button>`;
       };
       const people = (c) => (c.occupants.length ? `<div class="voice-people">${c.occupants.map((id) =>
         `<div class="voice-person">${avatar(id, 'xs')}<span>${esc(first(user(id).name))}</span>${isMuted(id) ? icon('block-microphone') : ''}</div>`).join('')}</div>` : '');
 
+      const item = (c) => (c.type === 'voice' ? chBtn(c) + people(c) : chBtn(c));
+      const inCat = (k) => g.channels.filter((c) => (c.category || null) === k);
+      // Categoria fechada ainda mostra o canal aberto e quem tem não lidas (como no Ecoa)
+      const shown = (k, list) => (collapsed.has(k) ? list.filter((c) => (cur && c.id === cur.id) || state.unread[c.id] || voice.cid === c.id) : list);
+      const loose = inCat(null);
       $('channels').innerHTML = `
-        <div class="category"><div class="category-header">${icon('chevron-down')}<span class="ellipsis">Canais de texto</span>
-          <button class="category-add" data-new-channel="text" aria-label="Criar canal de texto" data-tip="Criar canal">${icon('plus')}</button></div>
-        ${text.map(chBtn).join('')}</div>
-        <div class="category"><div class="category-header">${icon('chevron-down')}<span class="ellipsis">Canais de voz</span>
-          <button class="category-add" data-new-channel="voice" aria-label="Criar sala de voz" data-tip="Criar sala">${icon('plus')}</button></div>
-        ${vox.map((c) => chBtn(c) + people(c)).join('')}</div>`;
+        <div class="category loose" data-cat-drop="">${loose.map(item).join('')}</div>
+        ${g.categories.map((k) => {
+          const closed = collapsed.has(k.id);
+          const kind = inCat(k.id).some((c) => c.type === 'text') || !inCat(k.id).length ? 'text' : 'voice';
+          return `<div class="category ${closed ? 'closed' : ''}" data-cat-drop="${k.id}">
+            <div class="category-header" data-category="${k.id}" role="button" tabindex="0" aria-expanded="${!closed}" ${owner ? 'draggable="true"' : ''}>
+              ${icon(closed ? 'chevron-right' : 'chevron-down')}<span class="ellipsis">${esc(k.name)}</span>
+              <button class="category-add" data-new-channel="${kind}" data-in-category="${k.id}" aria-label="Criar canal em ${esc(k.name)}" data-tip="Criar canal">${icon('plus')}</button></div>
+            ${shown(k.id, inCat(k.id)).map(item).join('')}</div>`;
+        }).join('')}`;
     }
 
     $('me-avatar').outerHTML = avatar(ME, 'sm', true).replace('<span class="avatar', '<span id="me-avatar" class="avatar');
@@ -393,7 +431,31 @@
       : `${c.type === 'text' ? '#' : ''}${c.name} · ${group().name} · Sintonia`;
   }
 
-  function renderMessages({ keepScroll = false, freshId = null } = {}) {
+  // "de:ana bolo" -> { from: 'ana', text: 'bolo' }
+  function parseQuery(raw) {
+    let from = '';
+    const text = raw.replace(/(^|\s)de:(\S+)/i, (_, sp, who) => { from = who.replace(/^@/, '').toLowerCase(); return ' '; }).trim();
+    return { text, from };
+  }
+  const fromMatches = (id, from) => {
+    const u = user(id);
+    return (u.handle || '').toLowerCase() === from || u.name.toLowerCase().startsWith(from) || u.name.toLowerCase().split(/\s+/).some((p) => p.startsWith(from));
+  };
+
+  // Troca só o que mudou no fim da lista: um vídeo tocando mais acima continua tocando
+  function patchList(box, html) {
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html;
+    const next = [...tpl.content.children];
+    for (const n of next) n._html = n.outerHTML;
+    const old = [...box.children];
+    let i = 0;
+    while (i < next.length && i < old.length && old[i]._html === next[i]._html) i++;
+    for (const n of old.slice(i)) n.remove();
+    for (const n of next.slice(i)) box.appendChild(n);
+  }
+
+  function renderMessages({ keepScroll = false, freshId = null, force = false, anchor = null } = {}) {
     const c = channel();
     if (!c || c.type !== 'text') return;
     const box = $('messages');
@@ -404,12 +466,30 @@
       box.innerHTML = `<div class="msg-skeleton" aria-label="Carregando mensagens">${'<div class="sk"><i></i><b></b></div>'.repeat(5)}</div>`;
       return;
     }
+    // Editando: não redesenha por baixo da pessoa (as atualizações esperam)
+    if (editing && editing.cid === c.id && !force) return;
 
-    const q = query.trim().toLowerCase();
-    const shown = q ? list.filter((m) => m.text.toLowerCase().includes(q) || user(m.author).name.toLowerCase().includes(q)) : list;
+    const pq = parseQuery(query);
+    const q = pq.text.toLowerCase();
+    const searching = !!(q || pq.from);
+    let shown = list;
+    if (searching && MODE === 'remote') shown = searchRes[c.id]?.key === query ? searchRes[c.id].list : null;
+    else if (searching) shown = list.filter((m) => (!pq.from || fromMatches(m.author, pq.from))
+      && (!q || m.text.toLowerCase().includes(q) || (!pq.from && user(m.author).name.toLowerCase().includes(q))));
     const ownerId = group()?.owner;
 
-    let html = q ? '' : c.dm ? `
+    // Onde começa o "Novas": a n-ésima mensagem de outra pessoa, contando do fim
+    const mark = newMark[c.id];
+    if (mark && !mark.id && list.length) {
+      let k = mark.count;
+      for (let i = list.length - 1; i >= 0; i--) {
+        if (list[i].author !== ME && --k === 0) { mark.id = list[i].id; break; }
+      }
+      mark.id ||= list.find((m) => m.author !== ME)?.id || null;
+      if (!mark.id) delete newMark[c.id];
+    }
+
+    let html = searching ? '' : more[c.id] ? '<div class="history-more" aria-live="polite">Carregando mensagens antigas…</div>' : c.dm ? `
       <div class="welcome">
         ${avatar(c.with, 'xl')}
         <h1>${esc(c.name)}</h1>
@@ -421,21 +501,26 @@
         <h1>Boas-vindas a #${esc(c.name)}</h1>
         <p class="muted">Este é o começo do canal #${esc(c.name)}.${c.topic ? ` ${esc(c.topic)}` : ''}</p>
       </div>`;
-    if (q && !shown.length) html = `<div class="empty-search">Nada encontrado para “${esc(query)}”.</div>`;
+    if (searching && !shown) html = '<div class="empty-search">Buscando…</div>';
+    else if (searching && !shown.length) html = `<div class="empty-search">Nada encontrado para “${esc(query)}”.</div>`;
+    else if (searching) html = `<div class="search-count">${shown.length === 50 && MODE === 'remote' ? 'As 50 mais recentes' : shown.length === 1 ? '1 resultado' : `${shown.length} resultados`} para “${esc(query)}”</div>`;
+    shown ||= [];
+    const all = shown === list ? list : [...list, ...shown];
 
     let prev = null; let lastDay = '';
     for (const m of shown) {
       const day = dayLabel(m.ts);
       if (day !== lastDay) { html += `<div class="day"><span>${day}</span></div>`; lastDay = day; prev = null; }
-      const reply = m.replyTo && list.find((x) => x.id === m.replyTo);
-      const grouped = !q && prev && prev.author === m.author && m.ts - prev.ts < 7 * 60e3 && !m.replyTo;
+      if (!searching && newMark[c.id]?.id === m.id) { html += '<div class="new-divider" role="separator"><span>Novas</span></div>'; prev = null; }
+      const reply = m.replyTo && all.find((x) => x.id === m.replyTo);
+      const grouped = !searching && prev && prev.author === m.author && m.ts - prev.ts < 7 * 60e3 && !m.replyTo;
       const u = user(m.author);
       const mine = m.author === ME;
       const canDelete = mine || ownerId === ME;
       const reacts = Object.entries(m.reactions || {}).filter(([, who]) => who.length);
       const img = m.image || imageCache[m.id];
       const imgHtml = img
-        ? `<img class="att" src="${img}" alt="Imagem enviada por ${esc(first(u.name))}">`
+        ? `<img class="att" src="${img}" alt="Imagem enviada por ${esc(first(u.name))}" data-lightbox>`
         : m.hasImage ? `<span class="att att-loading" data-img="${m.id}" aria-label="Carregando imagem"></span>` : '';
       html += `
         <article class="msg ${grouped ? '' : 'first'} ${reply ? 'has-reply' : ''} ${!mine && mentionsMe(m.text) ? 'mentioned' : ''} ${m.id === freshId ? 'fresh' : ''}" data-id="${m.id}">
@@ -444,12 +529,17 @@
             <div class="msg-gutter">${grouped ? `<span class="gutter-time">${timeFmt.format(m.ts)}</span>` : avatar(m.author)}</div>
             <div class="msg-content">
               ${grouped ? '' : `<div class="msg-head"><strong data-user="${m.author}">${esc(u.name)}</strong>${m.author === ownerId ? icon('crown', 'tag-owner') : ''}<time datetime="${new Date(m.ts).toISOString()}">${stamp(m.ts)}</time>${m.pinned ? icon('pin', 'tag-owner') : ''}</div>`}
-              <div class="msg-body">${format(m.text, q)}${imgHtml}</div>
+              ${editing && editing.mid === m.id ? `
+              <form class="edit-box">
+                <textarea rows="1" maxlength="4000" aria-label="Editar mensagem">${esc(editing.text)}</textarea>
+                <small>Esc para <button type="button" data-edit-cancel>cancelar</button> · Enter para <button type="submit">salvar</button></small>
+              </form>` : `<div class="msg-body">${format(m.text, pq.text)}${m.edited ? `<span class="edited" title="Editada ${esc(stamp(m.edited).toLowerCase())}">(editada)</span>` : ''}${imgHtml}</div>${embedsHtml(m)}`}
               ${reacts.length ? `<div class="reactions">${reacts.map(([e, who]) => `<button class="reaction ${who.includes(ME) ? 'mine' : ''}" data-react="${e}" title="${esc(who.map((w) => first(user(w).name)).join(', '))}">${e}<b>${who.length}</b></button>`).join('')}</div>` : ''}
             </div>
           </div>
           <div class="msg-tools">
             ${QUICK.map((e) => `<button data-react="${e}" aria-label="Reagir com ${e}">${e}</button>`).join('')}
+            ${mine ? `<button data-act="edit" aria-label="Editar" data-tip="Editar">${icon('edit')}</button>` : ''}
             <button data-act="reply" aria-label="Responder" data-tip="Responder">${icon('reply-arrow')}</button>
             <button data-act="pin" aria-label="${m.pinned ? 'Desafixar' : 'Fixar'}" data-tip="${m.pinned ? 'Desafixar' : 'Fixar'}">${icon('pin')}</button>
             ${canDelete ? `<button class="del" data-act="delete" aria-label="Apagar" data-tip="Apagar">${icon('trash')}</button>` : ''}
@@ -458,10 +548,193 @@
       prev = m;
     }
     const oldTop = box.scrollTop;
-    box.innerHTML = html;
-    if (keepScroll && !atBottom) box.scrollTop = oldTop;
+    patchList(box, html);
+    const divider = box.querySelector('.new-divider');
+    if (anchor) box.scrollTop = box.scrollHeight - anchor.h + anchor.t;   // carregou histórico em cima
+    else if (divider && mark && !mark.scrolled) {
+      mark.scrolled = true;
+      box.scrollTop += divider.getBoundingClientRect().top - box.getBoundingClientRect().top - 80;
+    } else if (keepScroll && !atBottom) box.scrollTop = oldTop;
     else box.scrollTop = box.scrollHeight;
+    stickBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+    updateJump();
     hydrateImages();
+    hydrateEmbeds();
+  }
+
+  function updateJump() {
+    const box = $('messages');
+    $('jump-latest').hidden = box.scrollHeight - box.scrollTop - box.clientHeight < 400;
+  }
+
+  // ---------- Prévias de link ----------
+  const YT = /^https?:\/\/(?:www\.|m\.|music\.)?(?:youtube\.com\/(?:watch\?(?:[^#\s]*&)?v=|shorts\/|embed\/|live\/)|youtu\.be\/)([\w-]{11})/i;
+  const linksIn = (text) => [...new Set(text.replace(/```[\s\S]*?```/g, '').replace(/\|\|[\s\S]*?\|\|/g, '').match(/https?:\/\/[^\s<]+/g) || [])]
+    .map((u) => u.replace(/[).,!?;:]+$/, '')).slice(0, 3);
+  function embedsHtml(m) {
+    return linksIn(m.text).map((url) => {
+      const data = embedCache[url];
+      const ok = data && data !== 'loading' && !data.none;
+      const yt = url.match(YT);
+      if (yt) {
+        return `<div class="embed yt">
+          <div class="embed-site">YouTube</div>
+          ${ok ? `<a class="embed-title" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(data.title)}</a>${data.description ? `<p class="embed-desc">${esc(data.description)}</p>` : ''}` : ''}
+          <button type="button" class="yt-thumb" data-yt="${yt[1]}" aria-label="Assistir aqui">
+            <img src="https://i.ytimg.com/vi/${yt[1]}/hqdefault.jpg" alt="" loading="lazy"><span class="yt-play" aria-hidden="true"></span></button>
+        </div>`;
+      }
+      if (!ok) return '';
+      return `<div class="embed">
+        ${data.site ? `<div class="embed-site">${esc(data.site)}</div>` : ''}
+        ${data.title ? `<a class="embed-title" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(data.title)}</a>` : ''}
+        ${data.description ? `<p class="embed-desc">${esc(data.description)}</p>` : ''}
+        ${data.image ? `<img class="embed-img" src="${esc(data.image)}" alt="" loading="lazy" referrerpolicy="no-referrer" data-lightbox>` : ''}
+      </div>`;
+    }).join('');
+  }
+  let embedBusy = false;
+  async function hydrateEmbeds() {
+    if (MODE !== 'remote' || embedBusy) return;
+    const c = channel();
+    const urls = [...new Set((state.messages[c?.id] || []).slice(-40).flatMap((m) => linksIn(m.text)))].filter((u) => !embedCache[u]);
+    if (!urls.length) return;
+    embedBusy = true;
+    let changed = false;
+    for (const url of urls) {
+      embedCache[url] = 'loading';
+      try { embedCache[url] = await api(`/api/embed?url=${encodeURIComponent(url)}`); changed ||= !embedCache[url].none; }
+      catch { embedCache[url] = { none: true }; }
+    }
+    embedBusy = false;
+    if (changed && channel()?.id === c.id) renderMessages({ keepScroll: true });
+  }
+  function playYoutube(btn) {
+    const f = document.createElement('iframe');
+    f.className = 'yt-frame';
+    f.src = `https://www.youtube-nocookie.com/embed/${btn.dataset.yt}?autoplay=1&rel=0`;
+    f.title = 'Vídeo do YouTube';
+    f.allow = 'autoplay; encrypted-media; picture-in-picture; fullscreen';
+    f.allowFullscreen = true;
+    f.referrerPolicy = 'strict-origin-when-cross-origin';
+    btn.replaceWith(f);
+  }
+
+  // ---------- Imagem em tela cheia ----------
+  let lightboxOpener = null;
+  function openLightbox(src, alt = '') {
+    let lb = $('lightbox');
+    if (!lb) {
+      lb = document.createElement('div');
+      lb.id = 'lightbox'; lb.className = 'lightbox'; lb.hidden = true;
+      lb.setAttribute('role', 'dialog'); lb.setAttribute('aria-modal', 'true'); lb.setAttribute('aria-label', 'Imagem em tela cheia');
+      lb.innerHTML = `<img alt="">
+        <div class="lightbox-bar"><a target="_blank" rel="noopener noreferrer"></a>
+          <button type="button" class="icon-btn" data-lb-close aria-label="Fechar">${icon('multiply')}</button></div>`;
+      document.body.appendChild(lb);
+      lb.addEventListener('click', (e) => { if (!e.target.closest('a')) closeLightbox(); });
+    }
+    lightboxOpener = document.activeElement;
+    lb.querySelector('img').src = src;
+    lb.querySelector('img').alt = alt;
+    const a = lb.querySelector('a');
+    a.href = src;
+    if (src.startsWith('data:')) { a.download = 'imagem.' + ((src.match(/^data:image\/(\w+)/) || [])[1] || 'png').replace('jpeg', 'jpg'); a.textContent = 'Baixar'; }
+    else { a.removeAttribute('download'); a.textContent = 'Abrir original'; }
+    lb.hidden = false;
+    lb.querySelector('[data-lb-close]').focus();
+  }
+  function closeLightbox() {
+    const lb = $('lightbox');
+    if (!lb || lb.hidden) return false;
+    lb.hidden = true;
+    lightboxOpener?.focus?.();
+    return true;
+  }
+
+  // ---------- Editar mensagem ----------
+  function startEdit(mid) {
+    const c = channel();
+    const m = (state.messages[c.id] || []).find((x) => x.id === mid);
+    if (!m || m.author !== ME) return;
+    editing = { cid: c.id, mid, text: m.text };
+    renderMessages({ keepScroll: true, force: true });
+    const ta = document.querySelector('.edit-box textarea');
+    if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); sizeEdit(ta); ta.closest('.msg')?.scrollIntoView({ block: 'nearest' }); }
+  }
+  function sizeEdit(ta) { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 300) + 'px'; }
+  function cancelEdit() {
+    if (!editing) return;
+    editing = null;
+    renderMessages({ keepScroll: true, force: true });
+    $('input').focus();
+  }
+  async function saveEdit() {
+    const e = editing;
+    if (!e) return;
+    const ta = document.querySelector('.edit-box textarea');
+    const text = (ta ? ta.value : e.text).trim();
+    const m = (state.messages[e.cid] || []).find((x) => x.id === e.mid);
+    if (!m || text === m.text) return cancelEdit();
+    if (!text) {
+      editing = null;
+      if (confirm('Apagar esta mensagem? Não dá para desfazer.')) return deleteMessage(e.cid, e.mid);
+      return renderMessages({ keepScroll: true, force: true });
+    }
+    if (MODE === 'remote') {
+      const out = await attempt(() => api('/api/messages', { method: 'PATCH', body: { id: m.id, body: text } }));
+      if (!out) return;
+      m.edited = out.edited;
+    } else m.edited = Date.now();
+    m.text = text;
+    editing = null;
+    save();
+    renderMessages({ keepScroll: true, force: true });
+    $('input').focus();
+  }
+
+  // ---------- Histórico: mensagens antigas ao chegar no topo ----------
+  async function loadOlder() {
+    const c = channel();
+    if (!c || c.type !== 'text' || MODE !== 'remote' || !more[c.id] || loadingOlder[c.id] || query || editing) return;
+    const list = state.messages[c.id];
+    if (!list?.length) return;
+    loadingOlder[c.id] = true;
+    try {
+      const out = await api(`/api/messages?channel=${c.id}&before=${list[0].id}`);
+      const have = new Set(state.messages[c.id].map((m) => m.id));
+      const older = out.messages.filter((m) => !have.has(m.id));
+      more[c.id] = out.more && older.length > 0;
+      const box = $('messages');
+      const anchor = { h: box.scrollHeight, t: box.scrollTop };
+      state.messages[c.id] = older.concat(state.messages[c.id]);
+      if (channel()?.id === c.id) renderMessages({ anchor });
+    } catch (err) { toast(err.message); }
+    finally { loadingOlder[c.id] = false; }
+  }
+
+  // Busca no histórico inteiro (modo com banco), com uma pausa enquanto digita
+  let searchTimer = null;
+  function scheduleSearch() {
+    clearTimeout(searchTimer);
+    const c = channel();
+    const raw = query;
+    const pq = parseQuery(raw);
+    renderMessages();
+    if (MODE !== 'remote' || !c || (!pq.text && !pq.from)) return;
+    searchTimer = setTimeout(async () => {
+      try {
+        const out = await api(`/api/messages?channel=${c.id}&q=${encodeURIComponent(pq.text)}&from=${encodeURIComponent(pq.from)}`);
+        searchRes[c.id] = { key: raw, list: out.messages };
+      } catch (err) { searchRes[c.id] = { key: raw, list: [] }; toast(err.message); }
+      if (query === raw && channel()?.id === c.id) renderMessages();
+    }, 300);
+  }
+
+  // Ao abrir um canal com não lidas, marca onde começam as novas
+  function markNew(cid) {
+    const n = state.unread[cid] || 0;
+    if (n > 0) newMark[cid] = { count: n }; else delete newMark[cid];
   }
 
   async function hydrateImages() {
@@ -636,12 +909,16 @@
 
   async function loadMessages(cid) {
     try {
-      const { messages } = await api(`/api/messages?channel=${cid}`);
-      const sig = JSON.stringify(messages.map((m) => [m.id, m.pinned, m.reactions]));
+      const { messages, more: hasMore } = await api(`/api/messages?channel=${cid}`);
+      const sig = JSON.stringify(messages.map((m) => [m.id, m.pinned, m.reactions, m.edited]));
       delete state.unread[cid];
       if (sig === lastSig[cid] && state.messages[cid]) return;
       lastSig[cid] = sig;
-      state.messages[cid] = messages;
+      // Mantém as antigas que a pessoa já carregou rolando para cima
+      const before = state.messages[cid] || [];
+      const older = messages.length ? before.filter((m) => m.ts < messages[0].ts) : [];
+      if (!older.length) more[cid] = hasMore;
+      state.messages[cid] = older.concat(messages);
       // Alguém que acabou de entrar no grupo: busca o nome antes de desenhar
       if (messages.some((m) => m.author && m.author !== ME && !state.users[m.author])) {
         await refreshBootstrap().catch(() => {});
@@ -803,7 +1080,8 @@
   function selectHome(dmId = null) {
     state.active.group = HOME;
     state.active.dm = dmId;
-    if (dmId) delete state.unread[dmId];
+    editing = null;
+    if (dmId) { markNew(dmId); delete state.unread[dmId]; }
     closeDrawer();
     query = ''; $('search').value = '';
     clearReply();
@@ -898,13 +1176,16 @@
     closeDrawer();
     query = ''; $('search').value = '';
     clearReply();
-    const c = channel(); if (c) delete state.unread[c.id];
+    editing = null;
+    const c = channel(); if (c) { markNew(c.id); delete state.unread[c.id]; }
     save(); renderAll();
   }
   function selectChannel(cid) {
     const g = group();
     if (!g) return;
     state.active.channel[g.id] = cid;
+    editing = null;
+    markNew(cid);
     delete state.unread[cid];
     closeDrawer();
     query = ''; $('search').value = '';
@@ -956,6 +1237,7 @@
     if (!text) return;
     const c = channel();
     $('send-btn').disabled = true;
+    delete newMark[c.id];
     const ok = await attempt(() => postMessage(c.id, text, replyTo ? { replyTo } : {}));
     if (ok) {
       input.value = ''; autosize();
@@ -1392,7 +1674,7 @@
     });
   }
 
-  function newChannelModal(type) {
+  function newChannelModal(type, categoryId = null) {
     openModal(type === 'voice' ? 'Criar sala de voz' : 'Criar canal', `
       <div class="seg">
         <label>${icon('hashtag')}<span>Texto</span><input type="radio" name="type" value="text" ${type === 'text' ? 'checked' : ''}></label>
@@ -1405,18 +1687,207 @@
       let name = String(fd.get('name')).trim();
       if (!name) return modalError('Dê um nome.');
       if (MODE === 'remote') {
-        const { channelId } = await api('/api/channels', { method: 'POST', body: { groupId: group().id, kind: t, name } });
+        const { channelId } = await api('/api/channels', { method: 'POST', body: { groupId: group().id, kind: t, name, categoryId } });
         await refreshBootstrap();
         selectChannel(channelId);
         return;
       }
       if (t === 'text') name = name.toLowerCase().replace(/\s+/g, '-').replace(/[^\p{L}\d_-]/gu, '');
       if (!name) return modalError('Use letras ou números no nome.');
-      const c = t === 'text' ? { id: 'c-' + uid(), type: 'text', name, topic: '' } : { id: 'v-' + uid(), type: 'voice', name, occupants: [] };
-      group().channels.push(c);
+      const g = group();
+      ensureCategories(g);
+      // Sem categoria escolhida: a mesma do último canal do mesmo tipo
+      const cat = categoryId || [...g.channels].reverse().find((x) => x.type === t)?.category || null;
+      const c = t === 'text' ? { id: 'c-' + uid(), type: 'text', name, topic: '', category: cat } : { id: 'v-' + uid(), type: 'voice', name, occupants: [], category: cat };
+      // Entra logo depois do último canal da categoria
+      const last = g.channels.map((x) => x.category || null).lastIndexOf(cat);
+      g.channels.splice(last < 0 ? g.channels.length : last + 1, 0, c);
       if (t === 'text') state.messages[c.id] = [];
       selectChannel(c.id);
     });
+  }
+
+  const slug = (name) => name.toLowerCase().replace(/\s+/g, '-').replace(/[^\p{L}\d_-]/gu, '');
+
+  function editChannelModal(cid) {
+    const { g, c } = findChannel(cid);
+    if (!g || !c || !isOwner(g)) return;
+    ensureCategories(g);
+    const opts = [`<option value="">Sem categoria</option>`, ...g.categories.map((k) =>
+      `<option value="${k.id}" ${(c.category || '') === k.id ? 'selected' : ''}>${esc(k.name)}</option>`)].join('');
+    openModal(c.type === 'voice' ? 'Editar sala de voz' : 'Editar canal', `
+      <label class="field"><span>Nome</span><input name="name" maxlength="32" required value="${esc(c.name)}"></label>
+      ${c.type === 'text' ? `<label class="field"><span>Tópico</span><input name="topic" maxlength="120" value="${esc(c.topic || '')}" placeholder="Do que se fala aqui"></label>` : ''}
+      <label class="field"><span>Categoria</span><select name="category">${opts}</select></label>
+      <div class="modal-actions split"><button type="button" class="btn ghost danger" data-delete-channel="${c.id}">${icon('trash')}Apagar</button>
+        <span><button type="button" class="btn ghost" data-close>Cancelar</button><button class="btn primary">Salvar</button></span></div>`,
+    async (fd) => {
+      let name = String(fd.get('name')).trim();
+      const topic = c.type === 'text' ? String(fd.get('topic') || '').trim() : c.topic;
+      const category = fd.get('category') || null;
+      if (!name) return modalError('Dê um nome.');
+      if (c.type === 'text') { name = slug(name); if (!name) return modalError('Use letras ou números no nome.'); }
+      if (MODE === 'remote') {
+        await api('/api/channels', { method: 'PATCH', body: { action: 'channel', id: c.id, name, topic, categoryId: category } });
+        await refreshBootstrap();
+      } else {
+        Object.assign(c, { name, topic });
+        if ((c.category || null) !== category) {
+          c.category = category;
+          g.channels.splice(g.channels.indexOf(c), 1);
+          const last = g.channels.map((x) => x.category || null).lastIndexOf(category);
+          g.channels.splice(last < 0 ? g.channels.length : last + 1, 0, c);
+        }
+      }
+      closeModal(); save(); renderAll();
+      toast('Canal salvo');
+    });
+  }
+
+  async function deleteChannel(cid) {
+    const { g, c } = findChannel(cid);
+    if (!g || !c) return;
+    if (c.type === 'text' && g.channels.filter((x) => x.type === 'text').length <= 1) return toast('O grupo precisa de pelo menos um canal de texto.');
+    const what = c.type === 'voice' ? `a sala “${c.name}”` : `#${c.name} e todas as mensagens dele`;
+    if (!confirm(`Apagar ${what}? Não dá para desfazer.`)) return;
+    if (MODE === 'remote' && (await attempt(() => api(`/api/channels?id=${c.id}`, { method: 'DELETE' }))) === undefined) return;
+    if (voice.cid === c.id) leaveVoice(true);
+    g.channels = g.channels.filter((x) => x.id !== c.id);
+    delete state.messages[c.id]; delete state.unread[c.id];
+    if (state.active.channel[g.id] === c.id) delete state.active.channel[g.id];
+    closeModal(); save(); renderAll();
+    if (MODE === 'remote') refreshBootstrap().then(renderAll).catch(() => {});
+    toast(c.type === 'voice' ? 'Sala apagada' : 'Canal apagado');
+  }
+
+  function categoryModal(kid = null) {
+    const g = group();
+    if (!isOwner(g)) return;
+    ensureCategories(g);
+    const k = kid ? g.categories.find((x) => x.id === kid) : null;
+    openModal(k ? 'Editar categoria' : 'Criar categoria', `
+      <label class="field"><span>Nome da categoria</span><input name="name" maxlength="32" required value="${esc(k?.name || '')}" placeholder="ex.: Jogos"></label>
+      <div class="modal-actions ${k ? 'split' : ''}">${k ? `<button type="button" class="btn ghost danger" data-delete-category="${k.id}">${icon('trash')}Apagar</button><span>` : ''}
+        <button type="button" class="btn ghost" data-close>Cancelar</button><button class="btn primary">${k ? 'Salvar' : 'Criar'}</button>${k ? '</span>' : ''}</div>`,
+    async (fd) => {
+      const name = String(fd.get('name')).trim().slice(0, 32);
+      if (!name) return modalError('Dê um nome.');
+      if (MODE === 'remote') {
+        if (k) await api('/api/channels', { method: 'PATCH', body: { action: 'category', id: k.id, name } });
+        else await api('/api/channels', { method: 'POST', body: { groupId: g.id, kind: 'category', name } });
+        await refreshBootstrap();
+      } else if (k) k.name = name;
+      else g.categories.push({ id: 'k-' + uid(), name });
+      closeModal(); save(); renderAll();
+    });
+  }
+
+  async function deleteCategory(kid) {
+    const g = group();
+    const k = g?.categories?.find((x) => x.id === kid);
+    if (!k) return;
+    if (!confirm(`Apagar a categoria “${k.name}”? Os canais dela continuam, só ficam sem categoria.`)) return;
+    if (MODE === 'remote' && (await attempt(() => api(`/api/channels?category=${k.id}`, { method: 'DELETE' }))) === undefined) return;
+    g.categories = g.categories.filter((x) => x.id !== k.id);
+    // Os canais sobem para o topo, na ordem em que estavam
+    const moved = g.channels.filter((c) => c.category === k.id);
+    moved.forEach((c) => { c.category = null; });
+    g.channels = [...g.channels.filter((c) => !moved.includes(c) && !c.category), ...moved, ...g.channels.filter((c) => c.category)];
+    closeModal(); save(); renderAll();
+    if (MODE === 'remote') refreshBootstrap().then(renderAll).catch(() => {});
+  }
+
+  // Menus do botão direito na lista de canais
+  function channelMenu(cid, anchor) {
+    const { g, c } = findChannel(cid);
+    if (!g || !c) return;
+    const items = [];
+    if (c.type === 'text') items.push({ id: 'invite', label: 'Convidar pessoas', icon: 'invite', run: () => inviteModal() });
+    if (state.unread[c.id]) items.push({ id: 'read', label: 'Marcar como lido', icon: 'checkmark', run: () => { delete state.unread[c.id]; save(); renderAll(); } });
+    if (isOwner(g)) {
+      if (items.length) items.push('-');
+      items.push({ id: 'edit', label: c.type === 'voice' ? 'Editar sala' : 'Editar canal', icon: 'settings', run: () => editChannelModal(c.id) });
+      items.push({ id: 'del', label: c.type === 'voice' ? 'Apagar sala' : 'Apagar canal', icon: 'trash', danger: true, run: () => deleteChannel(c.id) });
+    }
+    if (items.length) openMenu(items, anchor, 'below');
+  }
+  function categoryMenu(kid, anchor) {
+    const g = group();
+    const items = [
+      { id: 'fold', label: collapsed.has(kid) ? 'Abrir categoria' : 'Fechar categoria', icon: collapsed.has(kid) ? 'chevron-down' : 'chevron-right', run: () => toggleCategory(kid) },
+      { id: 'text', label: 'Criar canal', icon: 'hashtag', run: () => newChannelModal('text', kid) },
+      { id: 'voice', label: 'Criar sala de voz', icon: 'high-volume', run: () => newChannelModal('voice', kid) },
+    ];
+    if (isOwner(g)) items.push('-',
+      { id: 'edit', label: 'Editar categoria', icon: 'edit', run: () => categoryModal(kid) },
+      { id: 'del', label: 'Apagar categoria', icon: 'trash', danger: true, run: () => deleteCategory(kid) });
+    openMenu(items, anchor, 'below');
+  }
+
+  // ---------- Arrastar canais e categorias (só o dono) ----------
+  const drag = { kind: null, id: null };
+  function currentLayout(g) {
+    const blocks = [{ category: null, channels: [] }, ...g.categories.map((k) => ({ category: k.id, channels: [] }))];
+    for (const c of g.channels) (blocks.find((b) => b.category === (c.category || null)) || blocks[0]).channels.push(c.id);
+    return blocks;
+  }
+  function applyLayout(g, blocks) {
+    const byId = Object.fromEntries(g.channels.map((c) => [c.id, c]));
+    const catById = Object.fromEntries(g.categories.map((k) => [k.id, k]));
+    g.categories = blocks.filter((b) => b.category).map((b) => catById[b.category]);
+    g.channels = blocks.flatMap((b) => b.channels.map((id) => { byId[id].category = b.category; return byId[id]; }));
+  }
+  async function saveLayout(g, blocks) {
+    const before = currentLayout(g);
+    applyLayout(g, blocks);
+    save(); renderSidebar();
+    if (MODE !== 'remote') return;
+    const ok = await attempt(() => api('/api/channels', { method: 'PATCH', body: { action: 'layout', groupId: g.id, layout: blocks } }));
+    if (ok === undefined) { applyLayout(g, before); renderSidebar(); }
+  }
+  function clearDropMarks() {
+    document.querySelectorAll('.drop-before, .drop-after, .drop-into').forEach((el) => el.classList.remove('drop-before', 'drop-after', 'drop-into'));
+  }
+  // Onde soltar: antes/depois de um canal, dentro de uma categoria, ou antes/depois de uma categoria
+  function dropTarget(e) {
+    const g = group();
+    if (!g || !drag.kind) return null;
+    if (drag.kind === 'channel') {
+      const ch = e.target.closest('.ch[data-channel]');
+      if (ch && ch.dataset.channel !== drag.id) {
+        const r = ch.getBoundingClientRect();
+        return { el: ch, mode: e.clientY < r.top + r.height / 2 ? 'before' : 'after', channel: ch.dataset.channel };
+      }
+      const head = e.target.closest('[data-category]');
+      if (head) return { el: head, mode: 'into', category: head.dataset.category };
+      const box = e.target.closest('[data-cat-drop]');
+      if (box && !ch) return { el: box.querySelector('.category-header') || box, mode: 'into', category: box.dataset.catDrop || null };
+      return null;
+    }
+    const box = e.target.closest('[data-cat-drop]');
+    if (!box || !box.dataset.catDrop || box.dataset.catDrop === drag.id) return null;
+    const r = box.getBoundingClientRect();
+    return { el: box.querySelector('.category-header'), mode: e.clientY < r.top + Math.min(r.height / 2, 40) ? 'before' : 'after', category: box.dataset.catDrop };
+  }
+  function dropIt(t) {
+    const g = group();
+    const blocks = currentLayout(g);
+    if (drag.kind === 'channel') {
+      for (const b of blocks) b.channels = b.channels.filter((id) => id !== drag.id);
+      if (t.channel) {
+        const b = blocks.find((x) => x.channels.includes(t.channel));
+        const i = b.channels.indexOf(t.channel);
+        b.channels.splice(t.mode === 'before' ? i : i + 1, 0, drag.id);
+      } else {
+        blocks.find((x) => x.category === t.category).channels.push(drag.id);
+      }
+    } else {
+      const from = blocks.findIndex((b) => b.category === drag.id);
+      const [moving] = blocks.splice(from, 1);
+      const to = blocks.findIndex((b) => b.category === t.category);
+      blocks.splice(t.mode === 'before' ? to : to + 1, 0, moving);
+    }
+    saveLayout(g, blocks);
   }
 
   function pinsModal() {
@@ -1587,6 +2058,7 @@
       { id: 'settings', label: 'Configurações do grupo', icon: 'settings', run: () => openSettings('group', 'overview') },
       { id: 'text', label: 'Criar canal', icon: 'hashtag', run: () => newChannelModal('text') },
       { id: 'voice', label: 'Criar sala de voz', icon: 'high-volume', run: () => newChannelModal('voice') },
+      ...(owner ? [{ id: 'cat', label: 'Criar categoria', icon: 'menu', run: () => categoryModal() }] : []),
       '-',
       owner
         ? { id: 'delete', label: 'Apagar grupo', icon: 'trash', danger: true, run: () => deleteGroup(g) }
@@ -2304,8 +2776,12 @@
 
     $('channels').addEventListener('click', (e) => {
       const nc = e.target.closest('[data-new-channel]');
-      if (nc) return newChannelModal(nc.dataset.newChannel);
+      if (nc) return newChannelModal(nc.dataset.newChannel, nc.dataset.inCategory || null);
       if (e.target.closest('[data-invite]')) return inviteModal();
+      const ec = e.target.closest('[data-edit-channel]');
+      if (ec) return editChannelModal(ec.dataset.editChannel);
+      const cat = e.target.closest('[data-category]');
+      if (cat) return toggleCategory(cat.dataset.category);
       if (e.target.closest('[data-new-dm]')) return friendPicker();
       if (e.target.closest('[data-friends]')) return selectHome(null);
       const dm = e.target.closest('[data-dm]');
@@ -2316,6 +2792,48 @@
       // Como no Ecoa: um clique na sala de voz já entra nela
       const found = findChannel(ch.dataset.channel);
       if (found?.c?.type === 'voice' && voice.cid !== found.c.id) joinVoice(found.c.id);
+    });
+
+    $('channels').addEventListener('keydown', (e) => {
+      const cat = e.target.closest('[data-category]');
+      if (cat && e.target === cat && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); toggleCategory(cat.dataset.category); }
+    });
+    $('channels').addEventListener('contextmenu', (e) => {
+      const ch = e.target.closest('[data-channel]');
+      const cat = e.target.closest('[data-category]');
+      if (!ch && !cat) return;
+      e.preventDefault();
+      if (ch) channelMenu(ch.dataset.channel, ch); else categoryMenu(cat.dataset.category, cat);
+    });
+    $('channels').addEventListener('dragstart', (e) => {
+      const ch = e.target.closest?.('.ch[data-channel][draggable]');
+      const cat = e.target.closest?.('[data-category][draggable]');
+      if (ch) Object.assign(drag, { kind: 'channel', id: ch.dataset.channel });
+      else if (cat) Object.assign(drag, { kind: 'category', id: cat.dataset.category });
+      else return;
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', drag.id);
+      requestAnimationFrame(() => (ch || cat.parentElement).classList.add('dragging'));
+    });
+    $('channels').addEventListener('dragover', (e) => {
+      const t = dropTarget(e);
+      clearDropMarks();
+      if (!t) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      t.el.classList.add('drop-' + t.mode);
+    });
+    $('channels').addEventListener('drop', (e) => {
+      const t = dropTarget(e);
+      clearDropMarks();
+      if (!t) return;
+      e.preventDefault();
+      dropIt(t);
+    });
+    $('channels').addEventListener('dragend', () => {
+      clearDropMarks();
+      document.querySelectorAll('#channels .dragging').forEach((el) => el.classList.remove('dragging'));
+      drag.kind = drag.id = null;
     });
 
     $('find-btn').addEventListener('click', quickSwitcher);
@@ -2342,10 +2860,38 @@
       e.preventDefault(); sendFriendRequest(e.target);
     });
 
+    $('messages').addEventListener('scroll', () => {
+      const box = $('messages');
+      stickBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+      updateJump();
+      if (box.scrollTop < 200) loadOlder();
+    }, { passive: true });
+    // Imagem que termina de carregar não empurra a conversa para cima
+    $('messages').addEventListener('load', () => { if (stickBottom) { const b = $('messages'); b.scrollTop = b.scrollHeight; } }, true);
+    $('jump-latest').addEventListener('click', () => {
+      const box = $('messages');
+      box.scrollTo({ top: box.scrollHeight, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+    });
+    $('messages').addEventListener('submit', (e) => { if (e.target.matches('.edit-box')) { e.preventDefault(); saveEdit(); } });
+    $('messages').addEventListener('keydown', (e) => {
+      if (!e.target.closest('.edit-box')) return;
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); saveEdit(); }
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cancelEdit(); }
+    });
+    $('messages').addEventListener('input', (e) => {
+      if (editing && e.target.matches('.edit-box textarea')) { editing.text = e.target.value; sizeEdit(e.target); }
+    });
+
     $('messages').addEventListener('click', (e) => {
       const art = e.target.closest('.msg');
       const sp = e.target.closest('.spoiler');
       if (sp) { sp.classList.toggle('open'); return; }
+      if (e.target.closest('[data-edit-cancel]')) return cancelEdit();
+      if (e.target.closest('.edit-box')) return;
+      const yt = e.target.closest('[data-yt]');
+      if (yt) return playYoutube(yt);
+      const pic = e.target.closest('[data-lightbox]');
+      if (pic) return openLightbox(pic.src, pic.alt);
       const who = e.target.closest('[data-user]');
       if (who && !e.target.closest('.reply-ref')) {
         openPopout(who.dataset.user, who);
@@ -2362,6 +2908,7 @@
         art.classList.toggle('tapped');
         return;
       }
+      if (act === 'edit') return startEdit(mid);
       if (act === 'reply') setReply(mid);
       if (act === 'pin') togglePin(cid, mid);
       if (act === 'delete' && confirm('Apagar esta mensagem? Não dá para desfazer.')) deleteMessage(cid, mid);
@@ -2397,6 +2944,12 @@
     $('input').addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
       if (e.key === 'Escape' && replyTo) clearReply();
+      // Como no Ecoa: seta para cima com a caixa vazia edita sua última mensagem
+      if (e.key === 'ArrowUp' && !$('input').value) {
+        const c = channel();
+        const last = c && [...(state.messages[c.id] || [])].reverse().find((m) => m.author === ME);
+        if (last) { e.preventDefault(); startEdit(last.id); }
+      }
     });
     $('input').addEventListener('input', () => { autosize(); updateSend(); });
     $('reply-cancel').addEventListener('click', clearReply);
@@ -2430,7 +2983,7 @@
       if (!pop.hidden && !e.target.closest('.emoji-anchor')) pop.hidden = true;
     });
 
-    $('search').addEventListener('input', (e) => { query = e.target.value; renderMessages(); });
+    $('search').addEventListener('input', (e) => { query = e.target.value; scheduleSearch(); });
 
     $('mic-btn').addEventListener('click', toggleMute);
     $('deaf-btn').addEventListener('click', toggleDeaf);
@@ -2470,6 +3023,10 @@
       if (choice) return (choice.dataset.choice === 'create' ? newGroupModal : joinModal)();
       const sw = e.target.closest('.swatch');
       if (sw) sw.parentElement.querySelectorAll('.swatch').forEach((s) => s.setAttribute('aria-checked', String(s === sw)));
+      const delCh = e.target.closest('[data-delete-channel]');
+      if (delCh) return deleteChannel(delCh.dataset.deleteChannel);
+      const delCat = e.target.closest('[data-delete-category]');
+      if (delCat) return deleteCategory(delCat.dataset.deleteCategory);
       const fnd = e.target.closest('[data-find]');
       if (fnd) { closeModal(); return openDm(fnd.dataset.find); }
       const jump = e.target.closest('[data-jump]');
@@ -2501,6 +3058,7 @@
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && k === 'm') { e.preventDefault(); return toggleMute(); }
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && k === 'd') { e.preventDefault(); return toggleDeaf(); }
       if (e.key !== 'Escape') return;
+      if (closeLightbox()) return;
       if (!$('menu').hidden) { closeMenu(); menuOpener?.focus(); }
       else if (!$('popout').hidden) closePopout();
       else if (!$('modal-back').hidden) closeModal();
