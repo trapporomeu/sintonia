@@ -1,0 +1,15 @@
+# Servidor de sinalização das salas de voz (pasta signal/). Veja o README.
+services:
+  - type: web
+    name: sintonia-sinalizacao
+    runtime: node
+    plan: free
+    rootDir: signal
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /
+    envVars:
+      - key: SIGNAL_SECRET
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false

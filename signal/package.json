@@ -1,0 +1,15 @@
+{
+  "name": "sintonia-sinalizacao",
+  "private": true,
+  "type": "module",
+  "description": "Sinalização das salas de voz da Sintonia (Socket.IO). Publique à parte, por exemplo no Render.",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "socket.io": "^4.8.1"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

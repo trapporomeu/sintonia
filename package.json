@@ -9,8 +9,7 @@
     "db:check": "node --env-file-if-exists=.env scripts/check-db.mjs"
   },
   "dependencies": {
-    "@neondatabase/serverless": "^1.2.2",
-    "livekit-server-sdk": "^2.20.1"
+    "@neondatabase/serverless": "^1.2.2"
   },
   "engines": {
     "node": ">=22"

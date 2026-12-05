@@ -41,8 +41,8 @@
   const imageCache = {};
   const lastSig = {};
   const voice = { cid: null, muted: false, deaf: false, cam: null, screen: null, mic: null, analyser: null, speaking: new Set(),
-    room: null, remote: {} };   // room: sala do LiveKit; remote[id] = { cam, screen } (vídeo dos outros)
-  let LIVEKIT = false;    // o servidor tem as chaves do LiveKit? (áudio e vídeo de verdade)
+    mesh: null, remote: {}, meters: {} };   // mesh: ligações P2P; remote[id] = { cam, screen }; meters[id] = medidor de voz
+  let P2P = false;        // a sinalização está configurada? (áudio e vídeo de verdade, direto entre navegadores)
 
   // ---------- API ----------
   async function api(path, { method = 'GET', body } = {}) {
@@ -1106,8 +1106,8 @@
     sendPresence();
     toast(`Você entrou em ${c.name}`);
     chime('join');
-    // Com o LiveKit configurado, o microfone vai para a sala de verdade.
-    // Sem ele, o microfone só acende o indicador "falando".
+    // Com a sinalização configurada, o microfone vai para a sala de verdade (P2P).
+    // Sem ela, o microfone só acende o indicador "falando".
     if (navigator.mediaDevices?.getUserMedia) {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: micConstraints() });
@@ -1122,109 +1122,94 @@
         toast('Sem acesso ao microfone: você entra só ouvindo.');
       }
     }
-    if (MODE === 'remote' && LIVEKIT && voice.cid === cid) connectRoom(cid);
+    if (MODE === 'remote' && P2P && voice.cid === cid) connectMesh(cid);
   }
 
-  // ---------- LiveKit: áudio, câmera e tela de verdade ----------
-  let lkLoading = null;
-  function loadLiveKit() {
-    if (window.LivekitClient) return Promise.resolve(window.LivekitClient);
-    lkLoading ||= new Promise((resolve, reject) => {
+  // ---------- Voz P2P (igual ao Ecoa): áudio, câmera e tela direto entre navegadores ----------
+  let ioLoading = null;
+  function loadSocketIO() {
+    if (window.io) return Promise.resolve(window.io);
+    ioLoading ||= new Promise((resolve, reject) => {
       const s = document.createElement('script');
-      s.src = 'vendor/livekit-client.umd.js';
-      s.onload = () => resolve(window.LivekitClient);
-      s.onerror = () => { lkLoading = null; reject(new Error('Não deu para carregar o áudio.')); };
+      s.src = 'vendor/socket.io.min.js';
+      s.onload = () => resolve(window.io);
+      s.onerror = () => { ioLoading = null; reject(new Error('Não deu para carregar o áudio.')); };
       document.head.append(s);
     });
-    return lkLoading;
+    return ioLoading;
   }
 
-  async function connectRoom(cid) {
-    let LK, room;
+  async function connectMesh(cid) {
     try {
-      LK = await loadLiveKit();
-      const { url, token } = await api('/api/voice', { method: 'POST', body: { action: 'token', channelId: cid } });
+      await loadSocketIO();
+      const { url, token, iceServers } = await api('/api/voice', { method: 'POST', body: { action: 'token', channelId: cid } });
       if (voice.cid !== cid) return;
-      room = new LK.Room({ adaptiveStream: true, dynacast: true });
-      voice.room = room;
-      const E = LK.RoomEvent;
-      room
-        .on(E.TrackSubscribed, (track, pub, p) => remoteTrack(LK, track, p, true))
-        .on(E.TrackUnsubscribed, (track, pub, p) => remoteTrack(LK, track, p, false))
-        .on(E.ParticipantDisconnected, (p) => { delete voice.remote[p.identity]; voice.speaking.delete(p.identity); renderVoice(); })
-        .on(E.ActiveSpeakersChanged, (speakers) => {
-          const now = new Set(speakers.map((p) => p.identity).filter((id) => id !== ME));
-          for (const id of [...voice.speaking]) if (id !== ME && !now.has(id)) voice.speaking.delete(id);
-          now.forEach((id) => voice.speaking.add(id));
-          paintSpeaking();
-        })
-        .on(E.AudioPlaybackStatusChanged, () => {
-          if (!room.canPlaybackAudio) toast('Clique em qualquer lugar para ouvir a sala.');
-        })
-        .on(E.Disconnected, () => {
-          if (voice.room !== room) return;
-          voice.room = null; clearRemote();
-          if (voice.cid === cid) toast('O áudio da sala caiu. Saia e entre de novo.');
-        });
-      await room.connect(url, token);
-      if (voice.cid !== cid || voice.room !== room) { room.disconnect(); return; }
-      const lp = room.localParticipant;
-      const S = LK.Track.Source;
-      const mic = voice.mic?.getAudioTracks()[0];
-      if (mic) await lp.publishTrack(mic, { source: S.Microphone, stopOnUnpublish: false });
-      const cam = voice.cam?.getVideoTracks()[0];
-      if (cam) await lp.publishTrack(cam, { source: S.Camera, stopOnUnpublish: false });
-      const scr = voice.screen?.getVideoTracks()[0];
-      if (scr) await lp.publishTrack(scr, { source: S.ScreenShare, stopOnUnpublish: false });
+      voice.mesh = window.SintoniaP2P.connect({
+        url, token, iceServers, me: ME,
+        state: () => ({ muted: voice.muted, deaf: voice.deaf }),
+        local: () => ({ mic: voice.mic, camera: voice.cam, screen: voice.screen }),
+        onVideo: (id, kind, stream) => {
+          const r = (voice.remote[id] ||= {});
+          r[kind === 'camera' ? 'cam' : 'screen'] = stream;
+          if (!r.cam && !r.screen) delete voice.remote[id];
+          renderVoice();
+        },
+        onAudio: (id, sid, stream) => remoteAudio(id, sid, stream),
+        onStatus: (st) => { if (st === 'reconnecting' && voice.cid === cid) toast('Reconectando o áudio da sala…'); },
+        onError: (msg) => {
+          voice.mesh = null; clearRemote();
+          if (voice.cid === cid) toast(msg);
+        },
+      });
     } catch (err) {
-      if (room && voice.room === room) { voice.room = null; room.disconnect(); clearRemote(); }
       if (voice.cid === cid) toast(err.message || 'Não deu para conectar o áudio da sala.');
     }
   }
 
-  function remoteTrack(LK, track, p, on) {
-    const id = p.identity;
-    if (track.kind === 'audio') {
-      if (on) {
-        const el = track.attach();
-        el.dataset.voiceAudio = id;
-        el.muted = voice.deaf;
-        $('voice-audio').append(el);
-      } else track.detach().forEach((el) => el.remove());
+  // Áudio de outra pessoa: toca num <audio> escondido e mede quem está falando
+  function remoteAudio(id, sid, stream) {
+    const key = `${id}:${sid}`;
+    $('voice-audio').querySelector(`[data-voice-audio="${CSS.escape(key)}"]`)?.remove();
+    const m = voice.meters[key];
+    if (m) { try { m.src.disconnect(); } catch {} delete voice.meters[key]; }
+    if (!stream) {
+      if (!Object.keys(voice.meters).some((k) => k.startsWith(id + ':'))) { voice.speaking.delete(id); paintSpeaking(); }
       return;
     }
-    const key = track.source === LK.Track.Source.ScreenShare ? 'screen' : 'cam';
-    const r = (voice.remote[id] ||= {});
-    r[key] = on ? new MediaStream([track.mediaStreamTrack]) : null;
-    if (!r.cam && !r.screen) delete voice.remote[id];
-    renderVoice();
+    const el = document.createElement('audio');
+    el.autoplay = true; el.dataset.voiceAudio = key; el.muted = voice.deaf;
+    el.srcObject = stream;
+    $('voice-audio').append(el);
+    el.play().catch(() => toast('Clique em qualquer lugar para ouvir a sala.'));
+    try {
+      voice.audioCtx ||= new (window.AudioContext || window.webkitAudioContext)();
+      const an = voice.audioCtx.createAnalyser(); an.fftSize = 512;
+      const src = voice.audioCtx.createMediaStreamSource(stream);
+      src.connect(an);
+      voice.meters[key] = { id, an, src, buf: new Uint8Array(an.fftSize) };
+    } catch {}
   }
 
   function clearRemote() {
     $('voice-audio').replaceChildren();
+    for (const m of Object.values(voice.meters)) { try { m.src.disconnect(); } catch {} }
+    voice.meters = {};
     voice.remote = {};
     for (const id of [...voice.speaking]) if (id !== ME) voice.speaking.delete(id);
     renderVoice();
   }
 
-  // Manda (ou tira) uma faixa local da sala do LiveKit
-  async function publishLocal(stream, source, on) {
-    const room = voice.room;
-    const track = stream?.getVideoTracks()[0] || stream?.getAudioTracks()[0];
-    if (!room || !track || !window.LivekitClient) return;
-    try {
-      if (on) await room.localParticipant.publishTrack(track, { source: window.LivekitClient.Track.Source[source], stopOnUnpublish: false });
-      else await room.localParticipant.unpublishTrack(track, false);
-    } catch {}
+  // Manda (ou tira) câmera, tela ou microfone das ligações
+  function publishLocal(stream, kind, on) {
+    voice.mesh?.setTrack(kind, on ? stream : null);
   }
 
   function leaveVoice(silent = false) {
     if (!voice.cid) return;
     const { c } = findChannel(voice.cid);
     if (c) c.occupants = c.occupants.filter((id) => id !== ME);
-    if (voice.room) { const r = voice.room; voice.room = null; r.disconnect(); }
-    $('voice-audio').replaceChildren();
-    voice.remote = {};
+    if (voice.mesh) { const m = voice.mesh; voice.mesh = null; m.close(); }
+    clearRemote();
     for (const k of ['mic', 'cam', 'screen']) { voice[k]?.getTracks().forEach((t) => t.stop()); voice[k] = null; }
     voice.analyser?.ctx.close(); voice.analyser = null;
     voice.speaking.clear();
@@ -1245,6 +1230,7 @@
     const c = channel();
     if (c && c.type === 'voice') renderVoice();
     if (voice.cid) sendPresence();
+    voice.mesh?.sendState();
   }
   function toggleMute() {
     if (voice.deaf) { voice.deaf = false; voice.muted = false; }
@@ -1261,12 +1247,12 @@
   async function toggleCam() {
     if (voice.cam) {
       const old = voice.cam; voice.cam = null;
-      await publishLocal(old, 'Camera', false);
+      publishLocal(old, 'camera', false);
       old.getTracks().forEach((t) => t.stop());
     } else {
       try {
         voice.cam = await navigator.mediaDevices.getUserMedia({ video: camConstraints() });
-        publishLocal(voice.cam, 'Camera', true);
+        publishLocal(voice.cam, 'camera', true);
       } catch { toast('Não deu para abrir a câmera.'); }
     }
     syncMediaButtons(); renderVoice();
@@ -1274,16 +1260,16 @@
   async function toggleScreen() {
     if (voice.screen) {
       const old = voice.screen; voice.screen = null;
-      await publishLocal(old, 'ScreenShare', false);
+      publishLocal(old, 'screen', false);
       old.getTracks().forEach((t) => t.stop());
     } else {
       try {
-        const scr = await navigator.mediaDevices.getDisplayMedia({ video: true });
+        const scr = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
         voice.screen = scr;
-        publishLocal(scr, 'ScreenShare', true);
+        publishLocal(scr, 'screen', true);
         scr.getVideoTracks()[0].addEventListener('ended', () => {
           if (voice.screen !== scr) return;
-          voice.screen = null; publishLocal(scr, 'ScreenShare', false);
+          voice.screen = null; publishLocal(scr, 'screen', false);
           syncMediaButtons(); renderVoice();
         });
       } catch { toast('Compartilhamento de tela cancelado.'); }
@@ -1300,6 +1286,20 @@
       const loud = Math.sqrt(sum / buf.length) > 0.04;
       if (loud !== voice.speaking.has(ME)) { loud ? voice.speaking.add(ME) : voice.speaking.delete(ME); paintSpeaking(); }
     } else if (voice.speaking.has(ME)) { voice.speaking.delete(ME); paintSpeaking(); }
+    // Os outros: o volume do áudio que chega de cada um
+    if (MODE === 'remote') {
+      const loudNow = new Set();
+      for (const m of Object.values(voice.meters)) {
+        m.an.getByteTimeDomainData(m.buf);
+        let sum = 0;
+        for (const v of m.buf) { const x = (v - 128) / 128; sum += x * x; }
+        if (Math.sqrt(sum / m.buf.length) > 0.04 && !isMuted(m.id)) loudNow.add(m.id);
+      }
+      let changed = false;
+      for (const id of [...voice.speaking]) if (id !== ME && !loudNow.has(id)) { voice.speaking.delete(id); changed = true; }
+      for (const id of loudNow) if (!voice.speaking.has(id)) { voice.speaking.add(id); changed = true; }
+      if (changed) paintSpeaking();
+    }
     requestAnimationFrame(meter);
   })();
 
@@ -2293,7 +2293,7 @@
   function bindEvents() {
     // Navegadores só tocam áudio depois de um clique na página
     document.addEventListener('click', () => {
-      if (voice.room && !voice.room.canPlaybackAudio) voice.room.startAudio().catch(() => {});
+      document.querySelectorAll('#voice-audio audio').forEach((a) => { if (a.paused) a.play().catch(() => {}); });
     });
     $('rail').addEventListener('click', (e) => {
       const b = e.target.closest('[data-group]');
@@ -2530,7 +2530,7 @@
       const { user: u } = await api('/api/auth').catch(() => ({ user: null }));
       if (!u) { location.replace('index.html'); return; }
       MODE = 'remote';
-      LIVEKIT = !!health.livekit;
+      P2P = !!health.voice;
       me = u; ME = u.id;
       let saved = {};
       try { saved = JSON.parse(localStorage.getItem(ACTIVE)) || {}; } catch {}
