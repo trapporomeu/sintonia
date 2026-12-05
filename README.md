@@ -4,21 +4,26 @@ Grupos com canais de texto e salas de voz. Site estático em `public/`, API em `
 
 Sem banco conectado, o app abre em **modo demonstração**: avisa o motivo numa faixa no topo, guarda tudo só no navegador e simula as outras pessoas.
 
-## Banco de dados (Neon pela Vercel)
+## O que você precisa configurar (uma vez)
 
-1. No painel da Vercel, abra o projeto → **Storage** → **Create Database** → **Neon** → crie e conecte ao projeto, marcando Production, Preview e Development.
-2. Confira em **Settings → Environment Variables** se apareceram `DATABASE_URL`, `DATABASE_URL_UNPOOLED` e as `PG*` / `POSTGRES_*`.
-3. No computador, dentro desta pasta:
+O código já está pronto. Falta criar o site na Vercel e o banco no Neon. Nada disso pede para mexer no código.
+
+1. **Publicar o site.** Na Vercel, clique em **Add New → Project** e importe o repositório `trapporomeu/sintonia` (se pedir, autorize a Vercel no GitHub). Deixe **Framework Preset** em *Other* e o **Build Command** vazio; a pasta `public` já vem configurada no `vercel.json`. Clique em **Deploy**. O site abre em modo demonstração, com uma faixa explicando que falta o banco.
+2. **Criar o banco.** No projeto, abra **Storage → Create Database → Neon (Serverless Postgres)**. Escolha a região de São Paulo (`sa-east-1`) se aparecer, crie e conecte ao projeto marcando **Production, Preview e Development**.
+3. **Conferir as variáveis.** Em **Settings → Environment Variables** devem aparecer `DATABASE_URL`, `DATABASE_URL_UNPOOLED` e as `PG*` / `POSTGRES_*`. A Vercel cria todas sozinha; não digite nenhuma à mão.
+4. **Criar as tabelas.** No computador, dentro desta pasta:
 
 ```
 npm install
+npx vercel login
 npx vercel link
 npx vercel env pull .env
 npm run db:migrate
 npm run db:check
 ```
 
-4. Faça um novo deploy (as variáveis só valem para deploys feitos depois de criadas).
+   O `vercel link` pergunta qual projeto usar: escolha o `sintonia`. O `db:check` deve listar as tabelas, incluindo `friendships`, `blocks` e `dm_members`. Se um dia aparecer uma migração nova em `db/migrations`, rode `npm run db:migrate` de novo.
+5. **Publicar de novo.** Em **Deployments**, abra o último, clique em **⋯ → Redeploy** (as variáveis só valem para deploys feitos depois de criadas). Abra o site: a faixa de demonstração some e você já pode criar sua conta.
 
 O `.env` tem a senha do banco: ele está no `.gitignore` e nunca deve ir para o Git. O `.env.example` mostra só os nomes das chaves.
 
